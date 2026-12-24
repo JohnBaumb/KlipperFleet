@@ -1139,6 +1139,22 @@ class TestMainsailShimHeal:
             return f.read()
 
     @pytest.mark.asyncio
+    async def test_rechecks_shim_after_startup(self, monkeypatch):
+        """Mainsail can self-update while we run -> the shim heal repeats, not just at startup."""
+        import backend.main as main
+        for name in ("_migrate_moonraker_conf", "_ensure_navi_entry",
+                     "_ensure_sudoers", "_ensure_vendor_assets"):
+            monkeypatch.setattr(main, name, AsyncMock())
+        monkeypatch.setattr(main.flash_mgr, "refresh_beacon_path", AsyncMock())
+        shim = AsyncMock()
+        monkeypatch.setattr(main, "_ensure_mainsail_shim", shim)
+        sleeps = AsyncMock(side_effect=[None, None, asyncio.CancelledError])
+        monkeypatch.setattr(main.asyncio, "sleep", sleeps)
+        with pytest.raises(asyncio.CancelledError):
+            await main._startup_heals()
+        assert shim.await_count == 3  # startup + two re-checks
+
+    @pytest.mark.asyncio
     async def test_no_mainsail_root_is_noop(self, tmp_path, monkeypatch):
         """No ~/mainsail dir -> nothing written, no crash."""
         self._redirect_home(tmp_path, monkeypatch)

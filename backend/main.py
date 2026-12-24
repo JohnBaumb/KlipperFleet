@@ -58,6 +58,12 @@ async def _startup_heals() -> None:
         except Exception:
             logger.debug('Startup heal %s failed', heal.__name__, exc_info=True)
 
+    # Mainsail wipes its web root on every self-update, which can happen while we
+    # run: keep re-checking the shim so the sidebar tab does not wait for our restart.
+    while True:
+        await asyncio.sleep(60)
+        await _ensure_mainsail_shim()
+
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
@@ -68,7 +74,7 @@ async def lifespan(application: FastAPI):
 
 
 app = FastAPI(
-    title='KlipperFleet API', version='1.6.1-alpha', lifespan=lifespan
+    title='KlipperFleet API', version='1.6.2-alpha', lifespan=lifespan
 )
 
 
