@@ -179,7 +179,13 @@ class BuildManager:
                 version_info = await self.get_klipper_version()
                 yield f'>>> Klipper version: {version_info["version"]} ({version_info["commit"]})\n'
 
-                # Copy artifacts to persistent storage
+                # Copy artifacts to persistent storage. Drop the old set first: a
+                # profile moved to another MCU would leave, say, a stale .bin
+                # that wins over the new .uf2.
+                for ext in ('.bin', '.elf', '.elf.hex', '.uf2'):
+                    old = os.path.join(self.artifacts_dir, profile_name + ext)
+                    if os.path.exists(old):
+                        os.remove(old)
                 bin_src: str = os.path.join(self.klipper_dir, 'out', 'klipper.bin')
                 elf_src: str = os.path.join(self.klipper_dir, 'out', 'klipper.elf')
                 hex_src: str = os.path.join(

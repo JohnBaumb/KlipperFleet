@@ -231,11 +231,11 @@ class TestCanCacheByInterface:
 
 
 class TestResolveDfuIdStrict:
-    """Bug #8: strict mode should prevent single-device fallback."""
+    """Bug #8: never assume a lone DFU device is the target."""
 
     @pytest.mark.asyncio
-    async def test_strict_mode_skips_fallback(self):
-        """With strict=True, a single unmatched DFU device should not be returned."""
+    async def test_lone_unmatched_device_is_not_the_target(self):
+        """A single unmatched DFU device should not be returned."""
         from backend.flash_manager import FlashManager
         mgr = FlashManager("/tmp/klipper", "/tmp/katapult")
 
@@ -244,26 +244,13 @@ class TestResolveDfuIdStrict:
             {"id": "unrelated_serial", "name": "DFU Device", "serial": "UNRELATED", "type": "dfu"}
         ])
 
-        result = await mgr.resolve_dfu_id("my_device_id", strict=True)
-        # strict=True means no fallback — should return the original device_id
+        result = await mgr.resolve_dfu_id("my_device_id")
+        # No guessing: should return the original device_id
         assert result == "my_device_id"
 
     @pytest.mark.asyncio
-    async def test_non_strict_mode_uses_fallback(self):
-        """With strict=False (default), single DFU device should be used as fallback."""
-        from backend.flash_manager import FlashManager
-        mgr = FlashManager("/tmp/klipper", "/tmp/katapult")
-
-        mgr.discover_dfu_devices = AsyncMock(return_value=[
-            {"id": "only_dfu_device", "name": "DFU Device", "serial": "UNRELATED", "type": "dfu"}
-        ])
-
-        result = await mgr.resolve_dfu_id("my_device_id", strict=False)
-        assert result == "only_dfu_device"
-
-    @pytest.mark.asyncio
-    async def test_exact_match_works_in_strict_mode(self):
-        """Even in strict mode, an exact match should succeed."""
+    async def test_exact_match(self):
+        """An exact match resolves."""
         from backend.flash_manager import FlashManager
         mgr = FlashManager("/tmp/klipper", "/tmp/katapult")
 
@@ -271,7 +258,7 @@ class TestResolveDfuIdStrict:
             {"id": "exact_id", "name": "DFU Device", "serial": "SN123", "type": "dfu"}
         ])
 
-        result = await mgr.resolve_dfu_id("exact_id", strict=True)
+        result = await mgr.resolve_dfu_id("exact_id")
         assert result == "exact_id"
 
 
@@ -837,6 +824,7 @@ class TestMakeFlash:
         assert fleet[0]["exclude_from_build"] is True
         assert fleet[0]["exclude_from_batch"] is True
 
+
 # ---------------------------------------------------------------------------
 # Flash protocol (how) vs readiness (whether) — issue #25
 # ---------------------------------------------------------------------------
@@ -986,20 +974,6 @@ class TestFlashProtocolAndReadiness:
         assert flashed_by_ready(
             "ready", {"method": "can", "is_katapult": True}
         ) is True
-
-    def test_reconcile_flash_status(self):
-        """A device present at discovery must not be downgraded to offline just
-        because services were stopped and it's momentarily undetectable."""
-        from backend.main import reconcile_flash_status
-
-        # Re-check 'offline' but it was 'service' at discovery -> keep 'service'
-        assert reconcile_flash_status("offline", "service") == "service"
-        # Re-check 'offline' and it really was offline at discovery -> offline
-        assert reconcile_flash_status("offline", "offline") == "offline"
-        # No discovery status to fall back on -> trust the re-check
-        assert reconcile_flash_status("offline", None) == "offline"
-        # A successful transition (e.g. service -> ready after reboot) is kept
-        assert reconcile_flash_status("ready", "service") == "ready"
 
 
 # ---------------------------------------------------------------------------

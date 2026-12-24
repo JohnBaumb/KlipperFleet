@@ -3,7 +3,7 @@ from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
 from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from typing import List, Dict, Any, Optional, AsyncGenerator, Tuple, Set
+from typing import List, Dict, Any, Optional, AsyncGenerator, Awaitable, Callable, Tuple, Set
 from urllib.parse import urlparse
 import os
 import asyncio
@@ -45,6 +45,16 @@ async def _startup_heals() -> None:
     closed for minutes on a slow or filtered network, which reads as "the
     service is broken" right after an install.
     """
+    # First: a flash cut short by a crash or power loss left Klipper stopped.
+    # Not if one is running already, which owns the record now.
+    if _hardware_busy is None:
+        try:
+            message, _ = await _restore_services()
+            if message:
+                logger.warning('Recovered services: %s', message.strip())
+        except Exception:
+            logger.exception('Could not restore services after a crash')
+
     for heal in (
         _migrate_moonraker_conf,
         _ensure_mainsail_shim,
@@ -71,6 +81,7 @@ async def lifespan(application: FastAPI):
     heals = asyncio.create_task(_startup_heals())
     yield
     heals.cancel()
+    await _finish_background_tasks()
 
 
 app = FastAPI(
@@ -600,19 +611,6 @@ def flashed_by_ready(status: str, device: Dict[str, Any]) -> bool:
     return is_flashable_now(status, device)
 
 
-def reconcile_flash_status(rechecked: str, original: Optional[str]) -> str:
-    """Reconcile a post-service-stop re-check against the discovery status.
-
-    A device present at discovery doesn't vanish when we stop services to flash.
-    A running Klipper-mode CAN/serial MCU that wasn't rebooted into Katapult
-    becomes undetectable once Moonraker is down and re-checks as 'offline'. In
-    that case trust the discovery status so decisions and the summary reflect
-    the device's real state."""
-    if rechecked == 'offline' and original and original != 'offline':
-        return original
-    return rechecked
-
-
 def skip_reason(status: str, device: Dict[str, Any]) -> str:
     """Human-readable reason a device was skipped during a batch flash, for the
     summary. Mirrors is_flashable_now(): the only legitimate skips are offline
@@ -621,7 +619,7 @@ def skip_reason(status: str, device: Dict[str, Any]) -> str:
     if status == 'offline':
         return 'offline / unreachable'
     if status == 'service' and not flashes_directly(device):
-        return 'needs reboot — use Flash All'
+        return 'needs reboot, use Flash All'
     return status
 
 
@@ -674,13 +672,15 @@ class TaskStore:
         for tid, _ in completed[:to_remove]:
             del self.tasks[tid]
 
-    def create_task(self, task_id: str) -> None:
+    def create_task(self, task_id: str, label: str = '') -> None:
         self._cleanup()
         self.tasks[task_id] = {
             'status': 'running',
             'logs': [],
             'completed': False,
             'cancelled': False,
+            'label': label,
+            'writing': None,  # Name of the device being written, if any
             'device_statuses': {},  # Real-time status overrides (id -> status)
         }
 
@@ -703,17 +703,24 @@ class TaskStore:
         if task_id in self.tasks:
             self.tasks[task_id]['cancelled'] = True
             self.tasks[task_id]['status'] = 'cancelled'
+            writing = self.tasks[task_id].get('writing')
             self.tasks[task_id]['logs'].append(
-                '\n!!! TASK CANCELLED BY USER !!!\n'
+                f'\n!!! CANCELLED: finishing {writing} first, then stopping.\n'
+                if writing
+                else '\n!!! TASK CANCELLED BY USER !!!\n'
             )
 
     def is_cancelled(self, task_id: str) -> bool:
         return self.tasks.get(task_id, {}).get('cancelled', False)
 
-    def complete_task(self, task_id: str, status: str = 'completed') -> None:
+    def fail_task(self, task_id: str) -> None:
+        if task_id in self.tasks and not self.tasks[task_id]['cancelled']:
+            self.tasks[task_id]['status'] = 'failed'
+
+    def complete_task(self, task_id: str) -> None:
         if task_id in self.tasks:
-            if not self.tasks[task_id]['cancelled']:
-                self.tasks[task_id]['status'] = status
+            if self.tasks[task_id]['status'] == 'running':
+                self.tasks[task_id]['status'] = 'completed'
             self.tasks[task_id]['completed'] = True
 
     def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
@@ -731,9 +738,8 @@ task_store = TaskStore()
 _hardware_busy: Optional[str] = None
 
 
-def _claim_hardware(what: str) -> None:
-    """Reserve the printer/build tree, or 409 if a run is already in progress."""
-    global _hardware_busy
+def _require_not_busy() -> None:
+    """409 if a build, flash or reboot is running."""
     if _hardware_busy is not None:
         raise HTTPException(
             status_code=409,
@@ -742,6 +748,12 @@ def _claim_hardware(what: str) -> None:
                 'finish or cancel it first.'
             ),
         )
+
+
+def _claim_hardware(what: str) -> None:
+    """Reserve the printer/build tree, or 409 if a run is already in progress."""
+    global _hardware_busy
+    _require_not_busy()
     _hardware_busy = what
 
 
@@ -796,7 +808,7 @@ class FlashRequest(BaseModel):
     dfu_id: Optional[str] = None
     baudrate: Optional[int] = 250000  # Serial baudrate for Katapult
     use_magic_baud: Optional[bool] = False
-    use_dfu_exit: Optional[bool] = True
+    use_dfu_exit: Optional[bool] = None  # None: use the device's setting
     keep_moonraker: bool = False
 
 
@@ -924,6 +936,17 @@ async def get_health() -> Dict[str, Any]:
     if not os.path.isfile('/etc/udev/rules.d/99-rp2040-boot.rules'):
         issues.append('RP2040 udev rules missing (re-run install.sh)')
 
+    # Without this, a restart kills a running flash tool mid-write.
+    try:
+        with open('/etc/systemd/system/klipperfleet.service') as f:
+            if 'KillMode=mixed' not in f.read():
+                issues.append(
+                    'Service file is outdated: a restart would interrupt a '
+                    'running flash (re-run install.sh)'
+                )
+    except OSError:
+        pass
+
     # 5. Moonraker config
     conf_path = os.path.expanduser('~/printer_data/config/moonraker.conf')
     try:
@@ -985,6 +1008,21 @@ async def get_printer_ui(port: int = 80) -> Dict[str, str]:
 async def get_klipper_version() -> Dict[str, str]:
     """Returns the host firmware (Klipper/Kalico) git version information."""
     return await build_mgr.get_klipper_version()
+
+
+@app.get('/firmware/builds')
+async def get_firmware_builds() -> Dict[str, Dict[str, Any]]:
+    """Version and build time of each profile's saved firmware."""
+    return {
+        name[: -len('.build_info.json')]: info
+        for name in os.listdir(ARTIFACTS_DIR)
+        if name.endswith('.build_info.json')
+        and (
+            info := build_mgr.get_last_build_info(
+                name[: -len('.build_info.json')]
+            )
+        )
+    }
 
 
 class ConfigPreview(BaseModel):
@@ -1132,11 +1170,12 @@ async def rename_profile(name: str, body: ProfileRename) -> Dict[str, str]:
     os.rename(old_path, new_path)
 
     # Rename any matching artifacts (.bin, .elf, .elf.hex, .build_info.json)
-    for ext in ['.bin', '.elf', '.elf.hex', '.build_info.json']:
+    for ext in ['.bin', '.elf', '.elf.hex', '.uf2', '.build_info.json']:
         old_artifact = os.path.join(ARTIFACTS_DIR, f'{name}{ext}')
         new_artifact = os.path.join(ARTIFACTS_DIR, f'{body.new_name}{ext}')
         if os.path.exists(old_artifact):
             os.rename(old_artifact, new_artifact)
+    build_mgr._load_build_info_from_disk()
 
     # Update fleet references
     await fleet_mgr.rename_profile(name, body.new_name)
@@ -1173,50 +1212,56 @@ async def build_profile(
 
     custom_make_command = await _custom_make_command_for(device_id)
 
-    _claim_hardware(f'build {profile}')
-    task_id: str = f'task_{uuid.uuid4().hex[:12]}'
-    task_store.create_task(task_id)
+    async def work(task_id: str) -> None:
+        if not await _build(task_id, profile, custom_make_command):
+            task_store.fail_task(task_id)
 
-    async def generate() -> AsyncGenerator[str, None]:
-        try:
-            async for log in build_mgr.run_build(
-                config_path, custom_make_command=custom_make_command
-            ):
-                if task_store.is_cancelled(task_id):
-                    break
-                yield log
-        finally:
-            task_store.complete_task(task_id)
-            _release_hardware()
+    return _stream_task(_launch(f'build {profile}', work))
 
-    return StreamingResponse(
-        generate(), media_type='text/plain', headers={'X-Task-Id': task_id}
+
+async def _list_services() -> List[Dict[str, str]]:
+    """Klipper and Moonraker services, without KlipperFleet itself."""
+    # --plain: failed units otherwise start with a bullet, not their name.
+    process: Process = await asyncio.create_subprocess_shell(
+        'systemctl list-units --type=service --all --no-legend --plain '
+        "'klipper*' 'moonraker*'",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
     )
+    stdout, _ = await process.communicate()
+    services = []
+    for line in stdout.decode().splitlines():
+        # UNIT LOAD ACTIVE SUB DESCRIPTION
+        parts = (line.split(None, 4) + [''] * 4)[:4]
+        if (
+            parts[0].endswith('.service')
+            and parts[0] != 'klipperfleet.service'
+            and parts[1] != 'not-found'
+        ):
+            services.append(
+                {'name': parts[0], 'state': parts[2], 'sub': parts[3]}
+            )
+    return services
 
 
 async def manage_klipper_services(
-    action: str, keep_moonraker: bool = False
+    action: str,
+    keep_moonraker: bool = False,
+    only: Optional[List[str]] = None,
 ) -> str:
-    """Stops or starts all Klipper-related services.
+    """Stops or starts all Klipper-related services, or just those in `only`.
+
+    The returned log line starts with '!!!' if any of them failed.
 
     keep_moonraker leaves Moonraker running: restarting it can drop power
     devices it controls (issue #43).
     """
     try:
-        cmd_list_str: str = "systemctl list-units --type=service --all --no-legend 'klipper*' 'moonraker*' | awk '{print $1}'"
-        process: Process = await asyncio.create_subprocess_shell(
-            cmd_list_str,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await process.communicate()
-        services: List[str] = stdout.decode().splitlines()
-
         target_services: List[str] = [
-            s
-            for s in services
-            if s and s != 'klipperfleet.service' and s.endswith('.service')
-            and not (keep_moonraker and s.startswith('moonraker'))
+            s['name']
+            for s in await _list_services()
+            if (only is None or s['name'] in only)
+            and not (keep_moonraker and s['name'].startswith('moonraker'))
         ]
 
         if not target_services:
@@ -1233,10 +1278,19 @@ async def manage_klipper_services(
 
         target_services.sort(key=service_sort_key)
 
+        failed: List[str] = []
         for service in target_services:
             cmd: List[str] = ['sudo', '-n', 'systemctl', action, service]
             proc: Process = await asyncio.create_subprocess_exec(*cmd)
             await proc.wait()
+            if proc.returncode != 0:
+                failed.append(service)
+        if failed:
+            return (
+                f'!!! Failed to {action}: {", ".join(failed)}. Check '
+                '`journalctl -u klipperfleet` (re-run install.sh if sudo was '
+                'denied).\n'
+            )
 
         past_tense = {
             'stop': 'Stopped',
@@ -1245,34 +1299,21 @@ async def manage_klipper_services(
         }
         return f'>>> Successfully {past_tense.get(action, action)}: {", ".join(target_services)}\n'
     except Exception as e:
-        return f'>>> Error managing services: {str(e)}\n'
+        return f'!!! Error managing services: {str(e)}\n'
 
 
 async def get_services_status():
     """Returns the status of Klipper and Moonraker services."""
     try:
-        cmd = "systemctl list-units --type=service --all --no-legend 'klipper*' 'moonraker*' | awk '{print $1, $3, $4}'"
-        process: Process = await asyncio.create_subprocess_shell(
-            cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        stdout, _ = await process.communicate()
-        lines: List[str] = stdout.decode().splitlines()
-
-        status = []
-        for line in lines:
-            parts: List[str] = line.split()
-            if len(parts) >= 3:
-                name, active_state, sub_state = parts[0], parts[1], parts[2]
-                if name == 'klipperfleet.service':
-                    continue
-                status.append(
-                    {
-                        'name': name,
-                        'active': active_state == 'active',
-                        'status': sub_state,
-                    }
-                )
-        return status
+        return [
+            {
+                'name': s['name'],
+                'active': s['state'] == 'active',
+                'state': s['state'],
+                'status': s['sub'],
+            }
+            for s in await _list_services()
+        ]
     except Exception:
         return []
 
@@ -1322,6 +1363,11 @@ async def services_status():
 async def services_manage(action: str) -> Dict[str, str]:
     if action not in ['start', 'stop', 'restart']:
         raise HTTPException(status_code=400, detail='Invalid action')
+    _require_not_busy()
+    if action != 'start':
+        # allow_unknown: stopping Klipper is how you get out of "Moonraker is
+        # not answering".
+        await _require_idle(f'{action} services', allow_unknown=True)
     log: str = await manage_klipper_services(action)
     return {'message': log}
 
@@ -1340,6 +1386,15 @@ async def get_task_status(task_id: str, since: int = 0):
     logs: List[str] = task['logs']
     since = max(0, min(since, len(logs)))
     return {**task, 'logs': logs[since:], 'log_offset': since}
+
+
+@app.get('/task/active')
+async def get_active_task() -> Dict[str, Optional[str]]:
+    """The running task, so a reloaded page can pick it up again."""
+    for task_id, task in reversed(list(task_store.tasks.items())):
+        if not task['completed']:
+            return {'task_id': task_id, 'label': task['label']}
+    return {'task_id': None, 'label': None}
 
 
 @app.post('/task/cancel/{task_id}')
@@ -1362,10 +1417,741 @@ BATCH_ACTIONS = (
     'build-flash-all',
 )
 
+# How long to wait for Klipper to report the flashed boards afterwards.
+VERIFY_TIMEOUT_S: float = 45.0
+
+# Running tasks, held so they outlive the request that started them.
+_background: Set['asyncio.Task[None]'] = set()
+
+
+def _launch(label: str, work: Callable[[str], Awaitable[None]]) -> str:
+    """Claim the hardware and run work(task_id) detached from the request.
+
+    Flashes used to run inside the HTTP response, so closing the tab killed
+    dfu-util mid-write, left Klipper stopped, and never released the claim.
+    """
+    _claim_hardware(label)
+    task_id = f'task_{uuid.uuid4().hex[:12]}'
+    task_store.create_task(task_id, label)
+
+    async def run() -> None:
+        try:
+            await work(task_id)
+        except Exception as e:
+            logger.exception('Task %s (%s) failed', task_id, label)
+            task_store.add_log(task_id, f'!!! CRITICAL ERROR: {e}\n')
+            task_store.fail_task(task_id)
+        finally:
+            _release_hardware()
+            task_store.complete_task(task_id)
+
+    task = asyncio.create_task(run())
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+    return task_id
+
+
+def _stream_task(task_id: str) -> StreamingResponse:
+    """Follow a task's log. Disconnecting only stops the following."""
+    task = task_store.tasks[task_id]
+
+    async def follow() -> AsyncGenerator[str, None]:
+        sent = 0
+        while True:
+            done = task['completed']
+            while sent < len(task['logs']):
+                yield task['logs'][sent]
+                sent += 1
+            if done:
+                return
+            await asyncio.sleep(0.2)
+
+    return StreamingResponse(
+        follow(), media_type='text/plain', headers={'X-Task-Id': task_id}
+    )
+
+
+async def _finish_background_tasks() -> None:
+    """On shutdown: finish the current write, skip the rest, restart Klipper.
+
+    Needs KillMode=mixed in the systemd unit (see install.sh). Without it
+    systemd also signals the flash tool itself.
+    """
+    if not _background:
+        return
+    logger.warning('Shutting down: waiting for the running task to finish.')
+    for task_id, task in task_store.tasks.items():
+        if not task['completed']:
+            task_store.cancel_task(task_id)
+    await asyncio.gather(*list(_background), return_exceptions=True)
+
+
+async def _print_block(allow_unknown: bool = False) -> Optional[str]:
+    """Why the printer must be left alone right now, or None if it is idle."""
+    st = await flash_mgr.check_printer_printing()
+    if st['printing']:
+        return f'the printer is {st["state"]} (file: {st["filename"]})'
+    if (
+        st['state'] == 'unreachable'
+        and not allow_unknown
+        and any(
+            s['active']
+            and s['name'].startswith('klipper')
+            and 'mcu' not in s['name']
+            for s in await get_services_status()
+        )
+    ):
+        return (
+            'Moonraker is not answering, so KlipperFleet cannot tell whether a '
+            'print is running. Fix Moonraker, or stop Klipper first (Stop All)'
+        )
+    return None
+
+
+async def _require_idle(what: str, allow_unknown: bool = False) -> None:
+    reason = await _print_block(allow_unknown)
+    if reason:
+        raise HTTPException(status_code=409, detail=f'Cannot {what}: {reason}.')
+
+
+# --- Stopping and restoring services around a flash -----------------------
+
+
+def _restore_file() -> str:
+    return os.path.join(DATA_DIR, '.services_to_restore.json')
+
+
+async def _stop_services_for_flash(task_id: str, keep_moonraker: bool) -> None:
+    """Stop services, first recording on disk which ones to bring back.
+
+    The record survives a crash or power cut, so startup can finish the job.
+    """
+    names = [
+        s['name']
+        for s in await get_services_status()
+        if s['state'] != 'inactive'
+        and not (keep_moonraker and s['name'].startswith('moonraker'))
+    ]
+    with open(_restore_file(), 'w') as f:
+        json.dump(names, f)
+    message = await manage_klipper_services('stop', keep_moonraker)
+    task_store.add_log(task_id, message)
+    if message.startswith('!!!'):
+        raise RuntimeError(
+            'Services could not be stopped, so nothing was flashed.'
+        )
+
+
+async def _restore_services() -> Tuple[str, bool]:
+    """Start what _stop_services_for_flash stopped. Returns (log, klipper up)."""
+    try:
+        with open(_restore_file()) as f:
+            names: List[str] = json.load(f)
+    except (OSError, ValueError):
+        return '', False
+    if names:
+        message = await manage_klipper_services('start', only=names)
+    else:
+        message = '>>> Services were already stopped before the flash. Leaving them stopped.\n'
+    if not message.startswith('!!!'):
+        os.remove(_restore_file())
+    return message, any(
+        n.startswith('klipper') and 'mcu' not in n for n in names
+    )
+
+
+# --- The flash pipeline, shared by single and batch flashes ----------------
+
+
+async def _log_stream(
+    task_id: str, stream: AsyncGenerator[str, None], *success: str
+) -> bool:
+    """Log every line. True if one of the success markers appeared."""
+    ok = False
+    async for line in stream:
+        ok = ok or any(marker in line for marker in success)
+        task_store.add_log(task_id, line)
+    return ok
+
+
+def _preflight(dev: Dict[str, Any]) -> Optional[str]:
+    """Why this device cannot be flashed whatever state it is in, or None.
+
+    Checked before anything is rebooted, so a missing file cannot strand a
+    board in its bootloader.
+    """
+    if dev['method'] == 'beacon':
+        return None
+    if resolve_firmware_path(dev['profile'], dev['method']) is None:
+        return 'no firmware, build it first'
+    may_use_dfu = dev['method'] == 'dfu' or (
+        dev['method'] == 'serial'
+        and dev.get('dfu_id')
+        and not flashes_directly(dev)
+    )
+    if may_use_dfu and get_flash_offset(dev['profile']) is None:
+        return 'no bootloader offset in the profile'
+    return None
+
+
+def _wants_dfu_exit(dev: Dict[str, Any]) -> bool:
+    """Leave DFU after flashing, unless the user tested it and turned it off.
+
+    An untested board gets the attempt: if it fails, the board just stays in
+    DFU, which is where not trying would leave it.
+    """
+    return bool(dev.get('use_dfu_exit') or not dev.get('dfu_exit_tested'))
+
+
+async def _enter_bootloader(task_id: str, devs: List[Dict[str, Any]]) -> None:
+    """Reboot devices into their bootloaders and wait for each one.
+
+    Sets dev['target'] = (method, id) on every device that arrives.
+    """
+    log = lambda line: task_store.add_log(task_id, line)  # noqa: E731
+    manual = False
+    for dev in devs:
+        if task_store.is_cancelled(task_id):
+            break
+        name, method = dev['name'], dev['method']
+        dev['rebooted'] = True
+        if method == 'dfu' and not dev.get('use_magic_baud'):
+            log(
+                f'!!! MANUAL ACTION REQUIRED: put {name} into DFU mode now '
+                '(BOOT0 + RESET).\n'
+            )
+            manual = True
+        elif method == 'dfu':
+            log(f'>>> Rebooting {name} to DFU mode...\n')
+            await _log_stream(task_id, flash_mgr.reboot_to_dfu(dev['id']))
+        else:
+            log(f'>>> Rebooting {name} to its bootloader...\n')
+            await _log_stream(
+                task_id,
+                flash_mgr.reboot_to_katapult(
+                    dev['id'],
+                    method=method,
+                    interface=dev.get('interface') or 'can0',
+                    is_bridge=dev.get('is_bridge', False),
+                    baudrate=dev.get('baudrate') or 250000,
+                ),
+            )
+            if method == 'serial' and dev.get('dfu_id'):
+                log(
+                    f'>>> If {name} does not appear, put it into DFU mode by '
+                    'hand (BOOT0 + RESET).\n'
+                )
+                manual = True
+
+    wait_s = 60 if manual else 30
+    pending = [d for d in devs if d.get('rebooted')]
+    if pending:
+        log(f'>>> Waiting up to {wait_s}s for {len(pending)} bootloader(s)...\n')
+    deadline = time.monotonic() + wait_s
+    # Always look once more after a cancel, so boards that made it can be
+    # sent back to their firmware.
+    while pending:
+        await asyncio.sleep(2)
+        for dev in list(pending):
+            dev['target'] = await flash_mgr.find_bootloader(
+                dev, port=dev.get('usb_port'), rebooted=True
+            )
+            if dev['target']:
+                pending.remove(dev)
+                log(f'>>> {dev["name"]} is ready: {dev["target"][1]}\n')
+        if time.monotonic() >= deadline or task_store.is_cancelled(task_id):
+            break
+
+
+async def _no_bootloader_reason(dev: Dict[str, Any]) -> str:
+    """Explain a device that was rebooted but never became flashable."""
+    if dev['method'] == 'can' and not dev.get('is_bridge'):
+        return 'never answered as Katapult on ' + (
+            dev.get('interface') or 'can0'
+        )
+    if dev['method'] == 'serial' and not os.path.exists(dev['id']):
+        return (
+            'left Klipper but its bootloader never showed up on USB; its '
+            'Katapult may be CAN-only. Power-cycle it, or flash via DFU'
+        )
+    if dev['method'] == 'dfu':
+        return 'never appeared in DFU mode'
+    return 'did not enter its bootloader'
+
+
+async def _write_firmware(
+    task_id: str, dev: Dict[str, Any], method: str, target: str
+) -> bool:
+    """Write the firmware. Never interrupted: a cancel waits for this."""
+    ok = '>>> Flashing successful!'
+    if method == 'beacon':
+        path = await flash_mgr.get_beacon_klipper_path()
+        if not path:
+            raise RuntimeError(
+                'beacon_klipper not found. Add it to moonraker.conf '
+                '[update_manager].'
+            )
+        return await _log_stream(
+            task_id, flash_mgr.flash_beacon(target, path), ok
+        )
+    firmware = resolve_firmware_path(dev['profile'], method)
+    if firmware is None:
+        raise RuntimeError('firmware file is missing')
+    if method == 'linux':
+        return await _log_stream(
+            task_id,
+            flash_mgr.flash_linux(firmware),
+            '>>> Linux MCU binary installed successfully.',
+        )
+    if method == 'direct':
+        return await _log_stream(
+            task_id,
+            flash_mgr.flash_make(
+                target, firmware, profile_config_path(dev['profile'])
+            ),
+            ok,
+        )
+    if method == 'can':
+        return await _log_stream(
+            task_id,
+            flash_mgr.flash_can(
+                target, firmware, interface=dev.get('interface') or 'can0'
+            ),
+            ok,
+        )
+    if method == 'dfu':
+        offset = get_flash_offset(dev['profile'])
+        if offset is None:
+            task_store.add_log(
+                task_id, _NO_OFFSET_MSG.format(profile=dev['profile'])
+            )
+            return False
+        return await _log_stream(
+            task_id,
+            flash_mgr.flash_dfu(
+                target, firmware, address=offset, leave=_wants_dfu_exit(dev)
+            ),
+            '>>> Flash operation complete.',
+        )
+    return await _log_stream(
+        task_id,
+        flash_mgr.flash_serial(
+            target, firmware, baudrate=dev.get('baudrate') or 250000
+        ),
+        ok,
+    )
+
+
+async def _flash_devices(
+    task_id: str,
+    devices: List[Dict[str, Any]],
+    action: str,
+    keep_moonraker: bool,
+    explicit: bool = False,
+) -> Tuple[Dict[str, str], Dict[str, Tuple[str, str]]]:
+    """Flash devices one at a time, bridges last.
+
+    explicit: the user picked this one device, so try a CAN node even if it
+    looks offline. A node whose host is in an error state does.
+
+    Returns (name -> result, name -> (protocol, live status)).
+    """
+    log = lambda line: task_store.add_log(task_id, line)  # noqa: E731
+    results: Dict[str, str] = {}
+    meta: Dict[str, Tuple[str, str]] = {}
+
+    # 1. Decide everything while services still run: nothing below reboots a
+    #    device that cannot then be flashed.
+    log('>>> Checking devices...\n')
+    can_devices = None
+    if any(d['method'] == 'can' for d in devices):
+        can_devices = await flash_mgr.discover_can_devices()
+    queue: List[Dict[str, Any]] = []
+    for dev in devices:
+        if dev['method'] == 'can' and dev['id'].startswith('/dev/'):
+            # Issue #16: a USB-to-CAN bridge registered by its serial path.
+            log(f'>>> {dev["name"]} has a serial path: using serial, not CAN.\n')
+            dev['method'], dev['is_katapult'] = 'serial', True
+        dev['fleet_id'] = dev['id']
+        name, protocol = dev['name'], resolve_flash_protocol(dev)
+        is_bridge = bool(dev.get('is_bridge'))
+        status = await flash_mgr.check_device_status(
+            dev['id'],
+            dev['method'],
+            dfu_id=dev.get('dfu_id'),
+            is_bridge=is_bridge,
+            interface=dev.get('interface') or 'can0',
+            serial_id=dev.get('serial_id'),
+            can_devices=can_devices,
+        )
+        meta[name] = (protocol, status)
+        task_store.update_device_status(task_id, dev['fleet_id'], status)
+        if status == 'offline' and explicit and dev['method'] == 'can':
+            status = 'service'
+
+        problem = _preflight(dev)
+        needs_reboot = (
+            status == 'service'
+            and protocol in ('katapult', 'dfu')
+            and (is_bridge or reboots_into_bootloader(action, dev))
+            and 'flash-all' in action
+        )
+        if problem:
+            results[name] = f'FAILED ({problem})'
+        elif (
+            protocol in ('linux', 'beacon')
+            or needs_reboot
+            or is_flashable_now(status, dev)
+        ):
+            dev['needs_reboot'] = needs_reboot
+            queue.append(dev)
+            continue
+        else:
+            word = 'FAILED' if explicit else 'SKIPPED'
+            results[name] = f'{word} ({skip_reason(status, dev)})'
+        log(f'!!! Not flashing {name}: {results[name]}\n')
+
+    if not queue or task_store.is_cancelled(task_id):
+        if not queue:
+            log('>>> Nothing to flash. Services were not touched.\n')
+        return results, meta
+
+    flashed: List[Dict[str, Any]] = []
+    try:
+        # 2. Clear the buses, and note which USB port each board is on.
+        await _stop_services_for_flash(task_id, keep_moonraker)
+        initial_serials = [
+            d['id']
+            for d in await flash_mgr.discover_serial_devices(
+                skip_moonraker=True
+            )
+        ]
+        for dev in queue:
+            dev['usb_port'] = await flash_mgr.device_usb_port(dev)
+
+        # 3. Reboot everything but bridges, which take the CAN bus with them.
+        group = [
+            d for d in queue if d['needs_reboot'] and not d.get('is_bridge')
+        ]
+        if group:
+            await asyncio.sleep(2)
+            await _enter_bootloader(task_id, group)
+
+        # 4. Flash, bridges last.
+        written: Set[Tuple[str, str]] = set()
+        for dev in sorted(queue, key=lambda d: bool(d.get('is_bridge'))):
+            if task_store.is_cancelled(task_id):
+                break
+            name, protocol = dev['name'], resolve_flash_protocol(dev)
+            if protocol in ('linux', 'beacon', 'direct'):
+                dev['target'] = (protocol, dev['id'])
+            elif not dev['needs_reboot']:
+                dev['target'] = await flash_mgr.find_bootloader(
+                    dev, port=dev['usb_port']
+                )
+            elif dev.get('is_bridge'):
+                await _enter_bootloader(task_id, [dev])
+                if task_store.is_cancelled(task_id):
+                    break
+            if (
+                dev.get('target') is None
+                and explicit
+                and dev['method'] == 'can'
+                and not dev.get('is_bridge')
+            ):
+                # The UUID names the board, so letting flashtool try is safe.
+                dev['target'] = ('can', dev['id'])
+
+            if dev.get('target') is None:
+                results[name] = f'FAILED ({await _no_bootloader_reason(dev)})'
+            elif dev['target'] in written:
+                results[name] = (
+                    'FAILED (another device was already flashed at '
+                    f'{dev["target"][1]}; check for duplicate IDs)'
+                )
+            if name in results:
+                log(f'!!! {name}: {results[name]}\n')
+                task_store.update_device_status(
+                    task_id, dev['fleet_id'], 'failed'
+                )
+                continue
+
+            method, target = dev['target']
+            written.add(dev['target'])
+            dev['attempted'] = True
+            log(f'\n>>> FLASHING {name} ({target}) with {dev.get("profile") or "Beacon firmware"}...\n')
+            task_store.update_device_status(
+                task_id, dev['fleet_id'], 'flashing'
+            )
+            task_store.tasks[task_id]['writing'] = name
+            try:
+                ok = await _write_firmware(task_id, dev, method, target)
+            except Exception as e:
+                log(f'!!! Error flashing {name}: {e}\n')
+                ok = False
+            finally:
+                task_store.tasks[task_id]['writing'] = None
+            results[name] = 'SUCCESS' if ok else 'FAILED'
+            task_store.update_device_status(
+                task_id, dev['fleet_id'], 'querying' if ok else 'failed'
+            )
+            if not ok:
+                continue
+
+            flashed.append(dev)
+            build_info = (
+                build_mgr.get_last_build_info(dev['profile'])
+                if dev.get('profile')
+                else None
+            )
+            if build_info:
+                dev['expected_version'] = build_info.get('version', 'unknown')
+                await fleet_mgr.update_device_version(
+                    dev['fleet_id'], build_info
+                )
+                log(f'>>> Version recorded: {dev["expected_version"]}\n')
+            # Issue #17: the by-id path can change with the firmware.
+            if dev['fleet_id'].startswith('/dev/serial/by-id/'):
+                await asyncio.sleep(2)
+                await _log_stream(
+                    task_id,
+                    flash_mgr.post_flash_rescan(
+                        dev['fleet_id'],
+                        initial_serials,
+                        fleet_mgr,
+                        port=dev['usb_port'],
+                        dev=dev,
+                    ),
+                )
+    finally:
+        # 5. Leave no board behind in a bootloader it was sent to for nothing.
+        for dev in queue:
+            if (
+                dev.get('rebooted')
+                and dev.get('target')
+                and not dev.get('attempted')
+            ):
+                method, target = dev['target']
+                log(f'>>> Returning {dev["name"]} to its firmware...\n')
+                try:
+                    await _log_stream(
+                        task_id,
+                        flash_mgr.reboot_device(
+                            target,
+                            mode='service',
+                            method=method,
+                            interface=dev.get('interface') or 'can0',
+                        ),
+                    )
+                except Exception as e:
+                    log(f'!!! Could not restart {dev["name"]}: {e}\n')
+        # A flashed bridge takes a moment to bring its CAN interface back, and
+        # Klipper gives up on the bus if it starts first.
+        for dev in queue:
+            if dev.get('is_bridge') and dev.get('target'):
+                interface = dev.get('interface') or 'can0'
+                for _ in range(15):
+                    await flash_mgr.ensure_canbus_up(interface)
+                    if await flash_mgr.is_interface_up(interface):
+                        break
+                    await asyncio.sleep(1)
+                else:
+                    log(f'!!! {interface} did not come back up.\n')
+        message, klipper_up = await _restore_services()
+        log(message)
+        if message.startswith('!!!'):
+            task_store.fail_task(task_id)
+
+    if klipper_up and flashed and not task_store.is_cancelled(task_id):
+        await _verify_versions(task_id, flashed)
+    return results, meta
+
+
+async def _verify_versions(task_id: str, flashed: List[Dict[str, Any]]) -> None:
+    """Ask Klipper what the flashed boards are really running."""
+    log = lambda line: task_store.add_log(task_id, line)  # noqa: E731
+    log('>>> Waiting for Klipper to report the flashed boards...\n')
+    start = time.monotonic()
+    nudged = False
+    found: Dict[str, str] = {}
+    while not found and time.monotonic() - start < VERIFY_TIMEOUT_S:
+        await asyncio.sleep(2)
+        mcus = await flash_mgr.get_mcu_versions()
+        for info in mcus.values():
+            version = info.get('version')
+            if not version or version == 'unknown':
+                continue
+            ident = info.get('identifier') or ''
+            if info.get('mcu_constants', {}).get('MCU') == 'linux':
+                ident = 'linux_process'
+            if ident:
+                found[os.path.realpath(ident) if ident.startswith('/dev/') else ident] = version
+        # Klipper that started before a board was back stays in error.
+        if (
+            not found
+            and not nudged
+            and time.monotonic() - start > VERIFY_TIMEOUT_S / 2
+        ):
+            nudged = True
+            log('>>> Klipper is not ready yet. Sending FIRMWARE_RESTART...\n')
+            await flash_mgr.trigger_firmware_restart()
+
+    for dev in flashed:
+        if dev['method'] == 'beacon':
+            continue
+        fid = dev['fleet_id']
+        live = found.get(os.path.realpath(fid) if fid.startswith('/dev/') else fid)
+        want = dev.get('expected_version', 'unknown')
+        if live is None:
+            log(
+                f'>>> WARNING: {dev["name"]} was flashed, but Klipper has not '
+                'reported it. Check that it is in printer.cfg and connected.\n'
+            )
+        elif want != 'unknown' and not live.startswith(want):
+            log(f'!!! {dev["name"]} reports {live}, expected {want}.\n')
+        else:
+            log(f'>>> Verified: {dev["name"]} is running {live}.\n')
+
+
+async def _run_builds(
+    task_id: str, action: str, devices: List[Dict[str, Any]]
+) -> Tuple[Dict[str, str], Set[str]]:
+    """The batch build phase. Returns (label -> result, failed profiles)."""
+    log = lambda line: task_store.add_log(task_id, line)  # noqa: E731
+    build_results: Dict[str, str] = {}
+    failed: Set[str] = set()
+    log('>>> STARTING BATCH BUILD PHASE <<<\n')
+    needed = get_batch_builds_needed(devices)
+    excluded = get_excluded_batch_builds(devices, needed)
+    had_builds_to_do = bool(needed)
+
+    # Flash Ready only flashes what is flashable right now, so do not compile
+    # for anything else.
+    if 'flash-ready' in action and needed:
+        ready_keys = set()
+        for d in devices:
+            if not d.get('profile') or is_excluded_from_batch(d):
+                continue
+            status = 'ready'
+            if d.get('method') != 'linux':
+                status = await flash_mgr.check_device_status(
+                    d['id'],
+                    d['method'],
+                    dfu_id=d.get('dfu_id'),
+                    is_bridge=d.get('is_bridge', False),
+                    interface=d.get('interface') or 'can0',
+                    serial_id=d.get('serial_id'),
+                )
+            if flashed_by_ready(status, d):
+                ready_keys.add(
+                    (d['profile'], d.get('custom_make_command') or None)
+                )
+        for key in needed - ready_keys:
+            log(
+                f'>>> Skipping build for {key[0]}: not ready to flash '
+                '(use Flash All).\n'
+            )
+        needed &= ready_keys
+        excluded = get_excluded_batch_builds(devices, needed)
+
+    if not needed:
+        if not any(d.get('profile') for d in devices):
+            log('>>> No profiles assigned to fleet devices. Skipping build.\n')
+        elif had_builds_to_do:
+            log(
+                '>>> No ready devices to flash, so nothing to build. '
+                'Use Flash All to build and flash everything.\n'
+            )
+        else:
+            log('>>> All profile targets are excluded from Build All.\n')
+
+    def order(key: Tuple[str, Optional[str]]) -> Tuple[str, str]:
+        return key[0], key[1] or ''
+
+    for profile, custom_cmd in sorted(needed, key=order):
+        if task_store.is_cancelled(task_id):
+            break
+        label = get_build_label(profile, custom_cmd)
+        log(f'\n>>> BATCH BUILD: Starting {label}...\n')
+        ok = await _build(task_id, profile, custom_cmd)
+        build_results[label] = 'SUCCESS' if ok else 'FAILED'
+        if not ok:
+            failed.add(profile)
+        log(f'>>> BATCH BUILD: Finished {label}\n')
+    for profile, custom_cmd in sorted(excluded, key=order):
+        build_results[get_build_label(profile, custom_cmd)] = 'EXCLUDED'
+    return build_results, failed
+
+
+async def _build(
+    task_id: str, profile: str, custom_cmd: Optional[str]
+) -> bool:
+    """Build one profile. Unlike a flash, a cancel stops it right away."""
+    ok = False
+    stream = build_mgr.run_build(
+        profile_config_path(profile), custom_make_command=custom_cmd
+    )
+    try:
+        async for line in stream:
+            task_store.add_log(task_id, line)
+            ok = ok or '>>> Build successful!' in line
+            if task_store.is_cancelled(task_id):
+                return False
+    except Exception as e:
+        task_store.add_log(task_id, f'!!! Error during build: {e}\n')
+        return False
+    finally:
+        await stream.aclose()
+    return ok
+
+
+def _log_summary(
+    task_id: str,
+    build_results: Dict[str, str],
+    flash_results: Dict[str, str],
+    flash_meta: Dict[str, Tuple[str, str]],
+) -> None:
+    log = lambda line: task_store.add_log(task_id, line)  # noqa: E731
+    colors = {'SUCCESS': 'GREEN', 'SKIPPED': 'YELLOW', 'EXCLUDED': 'YELLOW'}
+    log('\n======================== [SUMMARY] ========================\n')
+    if build_results:
+        log('\n  BUILD RESULTS:\n')
+        for label, result in build_results.items():
+            note = ' (excluded from Build All)' if result == 'EXCLUDED' else ''
+            log(
+                f'  [COLOR:{colors.get(result, "RED")}]  - {label}: '
+                f'{result}{note}[/COLOR]\n'
+            )
+    if flash_results:
+        log('\n  FLASH RESULTS:\n')
+        rows = [('DEVICE', '[PROTOCOL, STATUS]', 'RESULT', 'REASON')]
+        for name, result in flash_results.items():
+            # "FAILED (reason)" -> "FAILED", "reason"
+            word, _, reason = result.partition(' (')
+            rows.append(
+                (
+                    name,
+                    '[{}, {}]'.format(*flash_meta.get(name, ('-', '-'))),
+                    word,
+                    reason[:-1],
+                )
+            )
+        widths = [max(len(r[i]) for r in rows) for i in range(3)]
+        for i, row in enumerate(rows):
+            cells = '   '.join(c.ljust(w) for c, w in zip(row, widths))
+            line = f'{cells}   {row[3]}'.rstrip()
+            if i == 0:
+                log(f'      {line}\n')
+            else:
+                log(
+                    f'  [COLOR:{colors.get(row[2], "RED")}]  - {line}[/COLOR]\n'
+                )
+    log('\n===========================================================\n')
+
 
 @app.post('/batch/{action}')
 async def batch_operation(
-    action: str, background_tasks: BackgroundTasks, keep_moonraker: bool = False
+    action: str, keep_moonraker: bool = False
 ) -> Dict[str, str]:
     """Performs batch operations (build, flash-ready, flash-all, etc.)"""
     if action not in BATCH_ACTIONS:
@@ -1374,952 +2160,71 @@ async def batch_operation(
             detail=f"Unknown batch action '{action}'. Expected one of: "
             f'{", ".join(BATCH_ACTIONS)}.',
         )
-    _claim_hardware(f'batch {action}')
-    task_id: str = f'task_{uuid.uuid4().hex[:12]}'
-    task_store.create_task(task_id)
+    if 'flash' in action:
+        await _require_idle('flash')
 
-    async def run_task() -> None:
-        services_stopped = False
-        # Result tracking for summary
-        build_results: Dict[str, str] = {}  # build label -> "SUCCESS"/"FAILED"/"EXCLUDED"
-        flash_results: Dict[
-            str, str
-        ] = {}  # device_name -> "SUCCESS"/"SKIPPED"/"FAILED"
-        # device_name -> (flash protocol, live status) for the summary table
+    async def work(task_id: str) -> None:
+        devices = await fleet_mgr.get_fleet()
+        build_results: Dict[str, str] = {}
+        flash_results: Dict[str, str] = {}
         flash_meta: Dict[str, Tuple[str, str]] = {}
-
-        try:
-            devices: List[Dict[str, Any]] = await fleet_mgr.get_fleet()
-
-            # 1. Build phase
-            if 'build' in action:
-                if task_store.is_cancelled(task_id):
-                    return
+        failed_builds: Set[str] = set()
+        if 'build' in action:
+            build_results, failed_builds = await _run_builds(
+                task_id, action, devices
+            )
+        if 'flash' in action and not task_store.is_cancelled(task_id):
+            # Again: a print can start while the builds run.
+            reason = await _print_block()
+            if reason:
                 task_store.add_log(
-                    task_id, '>>> STARTING BATCH BUILD PHASE <<<\n'
+                    task_id, f'\n!!! BATCH FLASH ABORTED: {reason}.\n'
                 )
-                # Deduplicate by (profile, custom_make_command) to handle
-                # devices with custom build steps. Build-excluded devices do
-                # not request builds, but still appear in the summary below.
-                builds_needed = get_batch_builds_needed(devices)
-                excluded_builds = get_excluded_batch_builds(
-                    devices, builds_needed
-                )
-                had_profiles = any(d.get('profile') for d in devices)
-                # Whether anything needed building before flash-ready pruning,
-                # so the "nothing to build" message can tell "all excluded"
-                # apart from "nothing was ready to flash".
-                had_builds_to_do = bool(builds_needed)
-
-                # For "Flash Ready", only build profiles whose devices will
-                # actually be flashed. No point compiling firmware for Katapult
-                # MCUs in service, offline devices, or excluded ones — Flash
-                # Ready won't flash them without a reboot (that's Flash All).
-                # Services are still running here, so status checks are accurate.
-                if 'flash-ready' in action and builds_needed:
-                    ready_keys = set()
-                    for d in devices:
-                        if (
-                            not d.get('profile')
-                            or d.get('exclude_from_batch')
-                            or d.get('exclude_from_build')
-                        ):
-                            continue
-                        if d.get('method') == 'linux':
-                            will_flash = True
-                        else:
-                            st = await flash_mgr.check_device_status(
-                                d['id'],
-                                d['method'],
-                                dfu_id=d.get('dfu_id'),
-                                is_bridge=d.get('is_bridge', False),
-                                interface=d.get('interface', 'can0'),
-                                serial_id=d.get('serial_id'),
-                            )
-                            will_flash = flashed_by_ready(st, d)
-                        if will_flash:
-                            ready_keys.add(
-                                (
-                                    d['profile'],
-                                    d.get('custom_make_command') or None,
-                                )
-                            )
-                    for key in list(builds_needed):
-                        if key not in ready_keys:
-                            task_store.add_log(
-                                task_id,
-                                f'>>> Skipping build for {key[0]} — not ready '
-                                f'to flash (use Flash All).\n',
-                            )
-                            builds_needed.discard(key)
-                    excluded_builds = get_excluded_batch_builds(
-                        devices, builds_needed
-                    )
-
-                if not builds_needed:
-                    if had_profiles and not had_builds_to_do:
-                        msg = (
-                            '>>> All profile targets are excluded from Build All. '
-                            'Skipping build.\n'
-                        )
-                    elif had_profiles:
-                        msg = (
-                            '>>> No ready devices to flash — nothing to build. '
-                            'Use Flash All to build and flash everything.\n'
-                        )
-                    else:
-                        msg = (
-                            '>>> No profiles assigned to fleet devices. '
-                            'Skipping build.\n'
-                        )
-                    task_store.add_log(task_id, msg)
+                task_store.fail_task(task_id)
+                return
+            task_store.tasks[task_id]['is_bus_task'] = True
+            task_store.add_log(task_id, '\n>>> BATCH FLASH: Starting...\n')
+            targets = []
+            for i, dev in enumerate(devices):
+                # Results are keyed by name, and names need not be unique.
+                if any(d['name'] == dev['name'] for d in devices[:i]):
+                    dev['name'] = f'{dev["name"]} ({dev["id"]})'
+                result = None
+                if is_excluded_from_batch(dev):
+                    result = 'EXCLUDED (excluded from batch)'
+                elif not dev.get('profile'):
+                    result = 'SKIPPED (no profile assigned)'
+                elif dev['profile'] in failed_builds:
+                    # The artifact on disk is from an older build.
+                    result = 'FAILED (build failed)'
+                if result:
+                    flash_results[dev['name']] = result
+                    flash_meta[dev['name']] = (resolve_flash_protocol(dev), '-')
                 else:
-                    for profile, custom_cmd in sorted(builds_needed, key=lambda k: (k[0], k[1] or '')):
-                        if task_store.is_cancelled(task_id):
-                            return
-                        label = get_build_label(profile, custom_cmd)
-                        task_store.add_log(
-                            task_id,
-                            f'\n>>> BATCH BUILD: Starting {label}...\n',
-                        )
-                        config_path: str = profile_config_path(profile)
-                        build_success = True
-                        async for log in build_mgr.run_build(config_path, custom_make_command=custom_cmd):
-                            if task_store.is_cancelled(task_id):
-                                return
-                            task_store.add_log(task_id, log)
-                            if '!!! Error' in log or 'Build failed' in log:
-                                build_success = False
-                        build_results[label] = (
-                            'SUCCESS' if build_success else 'FAILED'
-                        )
-                        task_store.add_log(
-                            task_id, f'>>> BATCH BUILD: Finished {label}\n'
-                        )
-
-                for profile, custom_cmd in sorted(excluded_builds, key=lambda k: (k[0], k[1] or '')):
-                    build_results[get_build_label(profile, custom_cmd)] = (
-                        'EXCLUDED'
-                    )
-
-            # 2. Flash phase
-            if 'flash' in action:
-                if task_store.is_cancelled(task_id):
-                    return
-
-                # Safety: refuse to flash while a print is in progress
-                print_status = await flash_mgr.check_printer_printing()
-                if print_status['printing']:
-                    task_store.add_log(
-                        task_id,
-                        f'\n!!! BATCH FLASH ABORTED: Printer is currently {print_status["state"]}'
-                        f' (file: {print_status["filename"]}). Cannot flash during a print.\n',
-                    )
-                    task_store.complete_task(task_id)
-                    return
-
-                task_store.tasks[task_id]['is_bus_task'] = True
-                task_store.add_log(task_id, '\n>>> BATCH FLASH: Starting...\n')
-
-                # Filter out devices excluded from batch operations
-                excluded_devices = [
-                    d for d in devices if is_excluded_from_batch(d)
-                ]
-                devices = [
-                    d for d in devices if not is_excluded_from_batch(d)
-                ]
-                if excluded_devices:
-                    excluded_names = ', '.join(
-                        d['name'] for d in excluded_devices
-                    )
-                    task_store.add_log(
-                        task_id, f'>>> Excluding from batch: {excluded_names}\n'
-                    )
-                    for excl_dev in excluded_devices:
-                        flash_results[excl_dev['name']] = 'EXCLUDED'
-                        flash_meta[excl_dev['name']] = (
-                            resolve_flash_protocol(excl_dev),
-                            '—',
-                        )
-
-                task_store.add_log(
-                    task_id,
-                    '>>> Checking device statuses before stopping services...\n',
-                )
-
-                # Normalize direct-flash profiles (AVR, SAM) so they are never sent
-                # through the Katapult path, even if the user hasn't explicitly set
-                # is_katapult: false in the fleet. resolve_flash_protocol() infers the
-                # same thing from the profile, but stamping the flag keeps any direct
-                # is_katapult reads consistent too.
-                for dev in devices:
-                    if dev.get('profile') and _is_direct_flash_profile(
-                        dev['profile']
-                    ):
-                        dev['is_katapult'] = False
-
-                # Issue #16: Auto-correct method for USB-to-CAN bridges whose device_id
-                # is a /dev/ serial path but method is "can".  These bridges connect via
-                # USB and must flash via serial (Katapult) or DFU, never CAN.
-                for dev in devices:
-                    if dev['method'] == 'can' and dev['id'].startswith('/dev/'):
-                        task_store.add_log(
-                            task_id,
-                            f'>>> Auto-correcting method for {dev["name"]}: '
-                            f'{dev["id"]} is a serial path, switching from CAN to serial.\n',
-                        )
-                        dev['method'] = 'serial'
-                        dev['is_katapult'] = True
-
-                # Pre-discover CAN devices while Moonraker is still running to identify "In Service" nodes
-                can_discovery: List[
-                    Dict[str, str]
-                ] = await flash_mgr.discover_can_devices()
-                can_status_map: Dict[str, str] = {
-                    d['id']: d.get('mode', 'offline') for d in can_discovery
-                }
-
-                reboot_tasks = []
-                device_statuses = {}
-                for dev in devices:
-                    if task_store.is_cancelled(task_id):
-                        return
-                    if not dev.get('profile'):
-                        continue
-
-                    # Use cached CAN status if possible
-                    if dev['method'] == 'can' and not dev.get('is_bridge'):
-                        status: str = can_status_map.get(dev['id'], 'offline')
-                    elif dev['method'] == 'can' and dev.get('is_bridge'):
-                        # Bridges need full status check — they may be in serial Katapult mode
-                        status = can_status_map.get(dev['id'])
-                        if not status or status == 'offline':
-                            status = await flash_mgr.check_device_status(
-                                dev['id'],
-                                dev['method'],
-                                dfu_id=dev.get('dfu_id'),
-                                is_bridge=True,
-                                interface=dev.get('interface', 'can0'),
-                                serial_id=dev.get('serial_id'),
-                            )
-                    else:
-                        status: str = await flash_mgr.check_device_status(
-                            dev['id'], dev['method']
-                        )
-
-                    device_statuses[dev['id']] = status
-                    task_store.update_device_status(task_id, dev['id'], status)
-
-                    # Save the original fleet ID before any reboot/flash may mutate dev['id']
-                    dev['fleet_id'] = dev['id']
-
-                    if status == 'service':
-                        # Reboot non-bridge devices that need bootloader entry.
-                        # Only "Flash All" reboots running MCUs into a bootloader;
-                        # "Flash Ready" leaves them alone and flashes only what is
-                        # already in a flashable state. Direct-flash devices
-                        # (AVR/SAM) flash in place and never need a reboot. Bridges
-                        # are handled in the second phase to avoid killing the CAN
-                        # bus prematurely.
-                        needs_reboot = reboots_into_bootloader(action, dev)
-                        if needs_reboot:
-                            reboot_tasks.append(
-                                {
-                                    'original_id': dev[
-                                        'fleet_id'
-                                    ],  # Use saved fleet ID (set above for all devices)
-                                    'id': dev['id'],
-                                    'method': dev['method'],
-                                    'name': dev['name'],
-                                    'use_magic_baud': dev.get(
-                                        'use_magic_baud', False
-                                    ),
-                                    'interface': dev.get('interface', 'can0'),
-                                    'baudrate': dev.get('baudrate', 250000),
-                                    'dfu_id': dev.get('dfu_id'),
-                                }
-                            )
-
-                # Stop services early to clear the bus for flashing
-                task_store.add_log(
-                    task_id, await manage_klipper_services('stop', keep_moonraker)
-                )
-                services_stopped = True
-
-                # Record initial serial devices to avoid misidentifying bridges later
-                initial_serials: List[str] = [
-                    d['id']
-                    for d in await flash_mgr.discover_serial_devices(
-                        skip_moonraker=True
-                    )
-                ]
-
-                if reboot_tasks:
-                    if task_store.is_cancelled(task_id):
-                        return
-                    await asyncio.sleep(2)
-
-                    has_manual_dfu = False
-                    for dev_info in reboot_tasks:
-                        if task_store.is_cancelled(task_id):
-                            return
-                        if dev_info['method'] == 'dfu':
-                            if dev_info.get('use_magic_baud'):
-                                task_store.add_log(
-                                    task_id,
-                                    f'>>> Requesting DFU reboot for {dev_info["name"]} ({dev_info["id"]})...\n',
-                                )
-                                async for log in flash_mgr.reboot_to_dfu(
-                                    dev_info['id']
-                                ):
-                                    if task_store.is_cancelled(task_id):
-                                        return
-                                    task_store.add_log(task_id, log)
-                            else:
-                                task_store.add_log(
-                                    task_id,
-                                    f'>>> MANUAL DFU ENTRY REQUIRED for {dev_info["name"]}. Please trigger DFU mode now (button/jumper).\n',
-                                )
-                                has_manual_dfu = True
-                        else:
-                            task_store.add_log(
-                                task_id,
-                                f'>>> Requesting Katapult reboot for {dev_info["name"]} ({dev_info["id"]})...\n',
-                            )
-                            async for log in flash_mgr.reboot_to_katapult(
-                                dev_info['id'],
-                                dev_info['method'],
-                                is_bridge=False,
-                                baudrate=dev_info.get('baudrate', 250000),
-                            ):
-                                if task_store.is_cancelled(task_id):
-                                    return
-                                task_store.add_log(task_id, log)
-
-                    wait_time: int = 60 if has_manual_dfu else 30
-                    task_store.add_log(
-                        task_id,
-                        f'>>> Waiting for devices to enter flash mode (up to {wait_time}s)...\n',
-                    )
-                    for i in range(wait_time // 2):
-                        if task_store.is_cancelled(task_id):
-                            return
-                        await asyncio.sleep(2)
-
-                        interfaces_in_task = set(
-                            d['interface']
-                            for d in reboot_tasks
-                            if d['method'] == 'can'
-                        )
-
-                        # Check if CAN interface is still up
-                        for interface in interfaces_in_task:
-                            if not await flash_mgr.is_interface_up(interface):
-                                # If we are waiting for CAN devices, this is a problem
-                                task_store.add_log(
-                                    task_id,
-                                    f'!!! CAN interface ({interface}) is DOWN. A bridge may have rebooted unexpectedly.\n',
-                                )
-                                task_store.add_log(
-                                    task_id,
-                                    f'>>> Attempting to bring {interface} back up...\n',
-                                )
-                                await flash_mgr.ensure_canbus_up(interface)
-
-                        ready_count = 0
-                        for dev_info in reboot_tasks:
-                            # Handle mode switching (Serial -> DFU)
-                            current_method = dev_info['method']
-                            current_id = dev_info['id']
-                            original_id = dev_info['original_id']
-
-                            # 1. Check if it switched to DFU mode
-                            resolved_dfu_id: str = (
-                                await flash_mgr.resolve_dfu_id(
-                                    current_id,
-                                    known_dfu_id=dev_info.get('dfu_id'),
-                                )
-                            )
-                            if resolved_dfu_id != current_id:
-                                # It's in DFU mode now!
-                                task_store.add_log(
-                                    task_id,
-                                    f'>>> Device {dev_info["name"]} detected in DFU mode: {resolved_dfu_id}\n',
-                                )
-
-                                # Update the main devices list using the original_id
-                                for d in devices:
-                                    if d['id'] == original_id:
-                                        d['id'] = resolved_dfu_id
-                                        d['method'] = 'dfu'
-                                        break
-
-                                # Update dev_info for the rest of this loop and future iterations
-                                dev_info['id'] = resolved_dfu_id
-                                dev_info['method'] = 'dfu'
-                                current_id = resolved_dfu_id
-                                current_method = 'dfu'
-
-                            # 2. If still serial, check if the ID changed (e.g. Klipper -> Katapult)
-                            elif current_method == 'serial':
-                                new_id: str = await flash_mgr.resolve_serial_id(
-                                    current_id
-                                )
-                                if new_id != current_id:
-                                    task_store.add_log(
-                                        task_id,
-                                        f'>>> Device {dev_info["name"]} serial ID changed: {new_id}\n',
-                                    )
-                                    # Update the main devices list using the original_id
-                                    for d in devices:
-                                        if d['id'] == original_id:
-                                            d['id'] = new_id
-                                            break
-                                    dev_info['id'] = new_id
-                                    current_id = new_id
-
-                            status: str = await flash_mgr.check_device_status(
-                                current_id,
-                                current_method,
-                                dfu_id=dev_info.get('dfu_id'),
-                                skip_moonraker=True,
-                                is_bridge=dev_info.get('is_bridge', False),
-                                interface=dev_info.get('interface', 'can0'),
-                            )
-                            task_store.update_device_status(
-                                task_id, current_id, status
-                            )
-                            if status in ['ready', 'dfu']:
-                                ready_count += 1
-
-                        if ready_count == len(reboot_tasks):
-                            # Count how many hardware devices are actually ready to be flashed
-                            hw_ready_count = 0
-                            for d in devices:
-                                if d.get('profile') and d['method'] != 'linux':
-                                    # Check status from task_store (which we just updated)
-                                    if task_store.get_device_status(
-                                        task_id, d['id']
-                                    ) in ['ready', 'dfu']:
-                                        hw_ready_count += 1
-
-                            linux_count = len(
-                                [
-                                    d
-                                    for d in devices
-                                    if d.get('profile')
-                                    and d['method'] == 'linux'
-                                ]
-                            )
-
-                            msg = f'>>> All {hw_ready_count} hardware device{"s" if hw_ready_count != 1 else ""}'
-                            if linux_count > 0:
-                                msg += f' and {linux_count} Linux Process{"es" if linux_count > 1 else ""}'
-
-                            verb = (
-                                'is'
-                                if (hw_ready_count + linux_count) == 1
-                                else 'are'
-                            )
-                            msg += f' {verb} ready!\n'
-
-                            task_store.add_log(task_id, msg)
-                            break
-                        task_store.add_log(
-                            task_id,
-                            f'>>> {ready_count}/{len(reboot_tasks)} hardware devices ready... (waiting)\n',
-                        )
-
-                # 2b. Actual flashing
-                # Sort: Non-bridges first, Bridges last
-                sorted_devices: List[Dict[str, Any]] = sorted(
-                    devices, key=lambda x: 1 if x.get('is_bridge') else 0
-                )
-
-                for dev in sorted_devices:
-                    if task_store.is_cancelled(task_id):
-                        return
-                    if not dev.get('profile'):
-                        continue
-
-                    # Check status (now bridge-aware)
-                    status: str = await flash_mgr.check_device_status(
-                        dev['id'],
-                        dev['method'],
-                        dfu_id=dev.get('dfu_id'),
-                        skip_moonraker=True,
-                        is_bridge=dev.get('is_bridge', False),
-                        interface=dev.get('interface', 'can0'),
-                        serial_id=dev.get('serial_id'),
-                    )
-
-                    # Don't let a running MCU that's merely undetectable with
-                    # services stopped (e.g. an un-rebooted Klipper CAN node
-                    # under Flash Ready) be mistaken for offline.
-                    status = reconcile_flash_status(
-                        status,
-                        device_statuses.get(dev.get('fleet_id', dev['id'])),
-                    )
-
-                    task_store.update_device_status(task_id, dev['id'], status)
-
-                    # Record protocol + live status for the summary table.
-                    flash_meta[dev['name']] = (
-                        resolve_flash_protocol(dev),
-                        status,
-                    )
-
-                    should_flash = False
-                    if 'flash-all' in action:
-                        should_flash = True
-                    elif 'flash-ready' in action:
-                        should_flash = is_flashable_now(status, dev)
-
-                    if should_flash:
-                        # CAN bridge already in Katapult serial mode: switch to serial flash
-                        if (
-                            dev.get('is_bridge')
-                            and dev['method'] == 'can'
-                            and status == 'ready'
-                            and dev.get('serial_id')
-                        ):
-                            serial_path = dev['serial_id']
-                            if os.path.exists(serial_path):
-                                task_store.add_log(
-                                    task_id,
-                                    f'>>> Bridge {dev["name"]} is already in Katapult mode (serial): {serial_path}\n',
-                                )
-                                dev['id'] = serial_path
-                                dev['method'] = 'serial'
-
-                        if dev.get('is_bridge') and status == 'service':
-                            if dev['method'] == 'dfu':
-                                task_store.add_log(
-                                    task_id,
-                                    f'>>> Rebooting Bridge Host {dev["name"]} to DFU mode...\n',
-                                )
-                                # Resolve the serial ID to trigger the reboot
-                                serial_id: str = (
-                                    await flash_mgr.resolve_serial_id(dev['id'])
-                                )
-                                async for log in flash_mgr.reboot_to_dfu(
-                                    serial_id
-                                ):
-                                    if task_store.is_cancelled(task_id):
-                                        return
-                                    task_store.add_log(task_id, log)
-
-                                task_store.add_log(
-                                    task_id,
-                                    '>>> Waiting for bridge to enter DFU mode...\n',
-                                )
-                                await asyncio.sleep(2)
-                                dfu_device: Optional[str] = None
-                                for _ in range(30):
-                                    if task_store.is_cancelled(task_id):
-                                        return
-                                    await asyncio.sleep(1)
-                                    current_dfus: List[
-                                        Dict[str, str]
-                                    ] = await flash_mgr.discover_dfu_devices()
-                                    if current_dfus:
-                                        # If there's only one, it's ours. If multiple, we'd need better matching,
-                                        # but usually there's only one bridge being flashed at a time.
-                                        dfu_device = current_dfus[0]['id']
-                                        break
-
-                                if dfu_device:
-                                    dev['id'] = dfu_device
-                                    status = 'ready'
-                                    task_store.add_log(
-                                        task_id,
-                                        f'>>> Bridge is now in DFU mode: {dev["id"]}\n',
-                                    )
-                                else:
-                                    task_store.add_log(
-                                        task_id,
-                                        '!!! Bridge did not enter DFU mode. Skipping.\n',
-                                    )
-                                    flash_results[dev['name']] = (
-                                        'FAILED (DFU timeout)'
-                                    )
-                                    continue
-                            else:
-                                task_store.add_log(
-                                    task_id,
-                                    f'>>> Rebooting Bridge Host {dev["name"]} to Katapult...\n',
-                                )
-
-                                # 1. Trigger the reboot
-                                async for log in flash_mgr.reboot_to_katapult(
-                                    dev['id'],
-                                    dev['method'],
-                                    dev.get('interface', 'can0'),
-                                    is_bridge=True,
-                                    baudrate=dev.get('baudrate', 250000),
-                                ):
-                                    if task_store.is_cancelled(task_id):
-                                        return
-                                    task_store.add_log(task_id, log)
-
-                                # 2. Wait for it to reappear as a SERIAL device (Katapult mode)
-                                task_store.add_log(
-                                    task_id,
-                                    '>>> Waiting for bridge to enter Katapult mode (Serial)...\n',
-                                )
-                                await asyncio.sleep(2)
-                                new_device: Optional[str] = None
-                                for _ in range(30):
-                                    if task_store.is_cancelled(task_id):
-                                        return
-                                    await asyncio.sleep(1)
-                                    current_serials: List[
-                                        Dict[str, str]
-                                    ] = await flash_mgr.discover_serial_devices(
-                                        skip_moonraker=True
-                                    )
-                                    current_ids: List[str] = [
-                                        d['id'] for d in current_serials
-                                    ]
-
-                                    # Look for a NEW serial device
-                                    for cid in current_ids:
-                                        if cid not in initial_serials:
-                                            new_device = cid
-                                            break
-                                    if new_device:
-                                        break
-
-                                    # Fallback: look for ANY Katapult device
-                                    for d in current_serials:
-                                        if (
-                                            'katapult' in d['id'].lower()
-                                            or 'canboot' in d['id'].lower()
-                                        ):
-                                            new_device = d['id']
-                                            break
-                                    if new_device:
-                                        break
-
-                                if new_device:
-                                    dev['id'] = new_device
-                                    dev['method'] = 'serial'
-                                    status = 'ready'
-                                    task_store.add_log(
-                                        task_id,
-                                        f'>>> Bridge is now ready: {dev["id"]}\n',
-                                    )
-                                else:
-                                    task_store.add_log(
-                                        task_id,
-                                        '!!! Bridge did not enter Katapult mode. Skipping.\n',
-                                    )
-                                    flash_results[dev['name']] = (
-                                        'FAILED (Katapult timeout)'
-                                    )
-                                    continue
-
-                        # Direct-flash devices (e.g. AVR/SAM) flash in place without a bootloader
-                        is_direct_serial = flashes_directly(dev)
-                        if (
-                            status not in ['ready', 'dfu']
-                            and dev['method'] != 'linux'
-                            and not is_direct_serial
-                        ):
-                            reason = skip_reason(status, dev)
-                            task_store.add_log(
-                                task_id,
-                                f'!!! Skipping {dev["name"]} ({dev["id"]}) - {reason}.\n',
-                            )
-                            flash_results[dev['name']] = f'SKIPPED ({reason})'
-                            continue
-
-                        task_store.add_log(
-                            task_id,
-                            f'\n>>> FLASHING {dev["name"]} ({dev["id"]}) with {dev["profile"]}...\n',
-                        )
-                        firmware_path: Optional[str] = resolve_firmware_path(
-                            dev['profile'], dev['method']
-                        )
-
-                        if firmware_path is None:
-                            task_store.add_log(
-                                task_id,
-                                f'!!! Error: Firmware for {dev["profile"]} not found. Skipping.\n',
-                            )
-                            flash_results[dev['name']] = 'FAILED (no firmware)'
-                            continue
-
-                        task_store.update_device_status(
-                            task_id, dev['id'], 'flashing'
-                        )
-                        batch_flash_ok = False
-                        try:
-                            if flashes_directly(dev):
-                                # Direct-flash device — flash via make flash (handles AVR, SAM, etc.)
-                                config_path: str = profile_config_path(
-                                    dev['profile']
-                                )
-                                async for log in flash_mgr.flash_make(
-                                    dev['id'], firmware_path, config_path
-                                ):
-                                    if task_store.is_cancelled(task_id):
-                                        return
-                                    if (
-                                        '>>> Flashing successful!' in log
-                                        or '>>> Flash operation complete.'
-                                        in log
-                                    ):
-                                        batch_flash_ok = True
-                                    task_store.add_log(task_id, log)
-                            elif dev['method'] == 'serial':
-                                # Resolve ID in case it changed during reboot (e.g. Klipper -> Katapult)
-                                resolved_id: str = (
-                                    await flash_mgr.resolve_serial_id(dev['id'])
-                                )
-                                if resolved_id != dev['id']:
-                                    task_store.add_log(
-                                        task_id,
-                                        f'>>> Resolved serial ID: {dev["id"]} -> {resolved_id}\n',
-                                    )
-
-                                async for log in flash_mgr.flash_serial(
-                                    resolved_id,
-                                    firmware_path,
-                                    baudrate=dev.get('baudrate', 250000),
-                                ):
-                                    if task_store.is_cancelled(task_id):
-                                        return
-                                    if '>>> Flashing successful!' in log:
-                                        batch_flash_ok = True
-                                    task_store.add_log(task_id, log)
-                            elif dev['method'] == 'can':
-                                interface = dev.get('interface', 'can0')
-                                if not await flash_mgr.is_interface_up(
-                                    interface
-                                ):
-                                    raise IOError(
-                                        f'CAN interface ({interface}) is DOWN. Cannot flash device.'
-                                    )
-                                async for log in flash_mgr.flash_can(
-                                    dev['id'], firmware_path, interface
-                                ):
-                                    if task_store.is_cancelled(task_id):
-                                        return
-                                    if '>>> Flashing successful!' in log:
-                                        batch_flash_ok = True
-                                    task_store.add_log(task_id, log)
-                            elif dev['method'] == 'dfu':
-                                # strict: this ID is about to receive firmware.
-                                # The loose "only one DFU device, must be the
-                                # target" guess is fine for a status readout,
-                                # not for choosing what to overwrite.
-                                resolved_id: str = (
-                                    await flash_mgr.resolve_dfu_id(
-                                        dev['id'],
-                                        known_dfu_id=dev.get('dfu_id'),
-                                        strict=True,
-                                    )
-                                )
-                                offset: Optional[str] = get_flash_offset(
-                                    dev['profile']
-                                )
-                                if offset is None:
-                                    task_store.add_log(
-                                        task_id, _NO_OFFSET_MSG.format(
-                                            profile=dev['profile']
-                                        )
-                                    )
-                                    flash_results[dev['name']] = (
-                                        'FAILED (no bootloader offset)'
-                                    )
-                                    continue
-                                async for log in flash_mgr.flash_dfu(
-                                    resolved_id,
-                                    firmware_path,
-                                    address=offset,
-                                    leave=dev.get('use_dfu_exit', True),
-                                ):
-                                    if task_store.is_cancelled(task_id):
-                                        return
-                                    if (
-                                        '>>> Flashing successful!' in log
-                                        or '>>> Flash operation complete.'
-                                        in log
-                                    ):
-                                        batch_flash_ok = True
-                                    task_store.add_log(task_id, log)
-                            elif dev['method'] == 'linux':
-                                async for log in flash_mgr.flash_linux(
-                                    firmware_path
-                                ):
-                                    if task_store.is_cancelled(task_id):
-                                        return
-                                    if (
-                                        '>>> Linux MCU binary installed successfully.'
-                                        in log
-                                    ):
-                                        batch_flash_ok = True
-                                    task_store.add_log(task_id, log)
-
-                            if batch_flash_ok:
-                                task_store.update_device_status(
-                                    task_id, dev['id'], 'ready'
-                                )
-                                flash_results[dev['name']] = 'SUCCESS'
-
-                                # Update version info in fleet after successful flash
-                                build_info = build_mgr.get_last_build_info(
-                                    dev['profile']
-                                )
-                                if build_info:
-                                    fleet_id = dev['fleet_id']
-                                    await fleet_mgr.update_device_version(
-                                        fleet_id, build_info
-                                    )
-                                    ver = build_info.get('version', 'unknown')
-                                    commit = build_info.get('commit', 'unknown')
-                                    task_store.add_log(
-                                        task_id,
-                                        f'>>> Version recorded: {ver} ({commit})\n',
-                                    )
-
-                                # Issue #17: Post-flash serial rescan for USB devices
-                                fleet_id = dev['fleet_id']
-                                if fleet_id.startswith('/dev/serial/by-id/'):
-                                    task_store.add_log(
-                                        task_id,
-                                        '>>> Rescanning serial devices after flash...\n',
-                                    )
-                                    await asyncio.sleep(3)
-                                    async for (
-                                        log
-                                    ) in flash_mgr.post_flash_rescan(
-                                        fleet_id, initial_serials, fleet_mgr
-                                    ):
-                                        task_store.add_log(task_id, log)
-
-                            else:
-                                task_store.update_device_status(
-                                    task_id, dev['id'], 'failed'
-                                )
-                                flash_results[dev['name']] = 'FAILED'
-                        except Exception as e:
-                            task_store.add_log(
-                                task_id,
-                                f'!!! Error flashing {dev["name"]}: {str(e)}\n',
-                            )
-                            task_store.update_device_status(
-                                task_id, dev['id'], 'failed'
-                            )
-                            flash_results[dev['name']] = 'FAILED'
-                    else:
-                        reason = skip_reason(status, dev)
-                        task_store.add_log(
-                            task_id,
-                            f'>>> Skipping {dev["name"]} ({reason})\n',
-                        )
-                        flash_results[dev['name']] = f'SKIPPED ({reason})'
-
-                task_store.add_log(task_id, '\n>>> BATCH FLASH COMPLETED <<<\n')
-
-            # Generate summary
-            task_store.add_log(task_id, '\n')
-            task_store.add_log(
-                task_id,
-                '======================== [SUMMARY] ========================\n',
+                    targets.append(dev)
+            results, meta = await _flash_devices(
+                task_id, targets, action, keep_moonraker
             )
+            flash_results.update(results)
+            flash_meta.update(meta)
 
-            # Build summary
-            if build_results:
-                task_store.add_log(task_id, '\n  BUILD RESULTS:\n')
-                for profile, result in build_results.items():
-                    if result == 'SUCCESS':
-                        task_store.add_log(
-                            task_id,
-                            f'  [COLOR:GREEN]  - {profile}: {result}[/COLOR]\n',
-                        )
-                    elif result == 'EXCLUDED':
-                        task_store.add_log(
-                            task_id,
-                            f'  [COLOR:YELLOW]  - {profile}: {result} '
-                            '(excluded from Build All)[/COLOR]\n',
-                        )
-                    else:
-                        task_store.add_log(
-                            task_id,
-                            f'  [COLOR:RED]  - {profile}: {result}[/COLOR]\n',
-                        )
-
-            # Flash summary — columnar: device, [protocol, status], result, reason.
-            # protocol = how the board flashes (direct/katapult/dfu/linux);
-            # status = its live mode when the flash ran (ready/service/dfu/offline).
-            if flash_results:
-                task_store.add_log(task_id, '\n  FLASH RESULTS:\n')
-
-                def _meta_str(name: str) -> str:
-                    proto, st = flash_meta.get(name, ('—', '—'))
-                    return f'[{proto}, {st}]'
-
-                def _split_result(result: str) -> Tuple[str, str]:
-                    # "SKIPPED (reason)" / "FAILED (reason)" -> ("SKIPPED", "reason")
-                    if result.endswith(')') and '(' in result:
-                        i = result.index('(')
-                        return result[:i].strip(), result[i + 1:-1]
-                    if result == 'EXCLUDED':
-                        return 'EXCLUDED', 'excluded from batch'
-                    return result, ''
-
-                rows = [
-                    (n, _meta_str(n)) + _split_result(r)
-                    for n, r in flash_results.items()
-                ]
-                name_w = max([len(r[0]) for r in rows] + [len('DEVICE')])
-                meta_w = max(
-                    [len(r[1]) for r in rows] + [len('[PROTOCOL, STATUS]')]
-                )
-                res_w = max([len(r[2]) for r in rows] + [len('RESULT')])
-                task_store.add_log(
-                    task_id,
-                    f'      {"DEVICE":<{name_w}}   {"[PROTOCOL, STATUS]":<{meta_w}}'
-                    f'   {"RESULT":<{res_w}}   SKIP REASON\n',
-                )
-                for name, meta, res_word, reason in rows:
-                    line = (
-                        f'  - {name:<{name_w}}   {meta:<{meta_w}}   '
-                        f'{res_word:<{res_w}}   {reason}'
-                    ).rstrip()
-                    if res_word == 'SUCCESS':
-                        color = 'GREEN'
-                    elif res_word in ('SKIPPED', 'EXCLUDED'):
-                        color = 'YELLOW'
-                    else:
-                        color = 'RED'
-                    task_store.add_log(task_id, f'  [COLOR:{color}]{line}[/COLOR]\n')
-
+        _log_summary(task_id, build_results, flash_results, flash_meta)
+        failures = [
+            r
+            for r in [*build_results.values(), *flash_results.values()]
+            if r.startswith('FAILED')
+        ]
+        if failures:
+            task_store.fail_task(task_id)
             task_store.add_log(
-                task_id,
-                '\n===========================================================\n',
+                task_id, f'\n!!! BATCH FINISHED WITH {len(failures)} FAILURE(S)\n'
             )
-
+        elif not task_store.is_cancelled(task_id):
             task_store.add_log(
                 task_id, '\n>>> ALL BATCH OPERATIONS COMPLETED <<<\n'
             )
 
-        except Exception as e:
-            task_store.add_log(task_id, f'!!! CRITICAL ERROR: {str(e)}\n')
-            task_store.complete_task(task_id, status='failed')
-        finally:
-            if services_stopped:
-                task_store.add_log(task_id, '>>> Returning to service...\n')
-                task_store.add_log(
-                    task_id, await manage_klipper_services('start', keep_moonraker)
-                )
-            task_store.complete_task(task_id)
-            _release_hardware()
-
-    background_tasks.add_task(run_task)
-    return {'task_id': task_id}
+    return {'task_id': _launch(f'batch {action}', work)}
 
 
 @app.get('/download/{profile}')
@@ -2354,7 +2259,7 @@ async def get_fleet(fast: bool = False) -> List[Dict[str, Any]]:
     is_task_running = False
     is_bus_task_running = False
     for tid, task in task_store.tasks.items():
-        if task.get('status') == 'running':
+        if not task.get('completed'):
             status_overrides.update(task.get('device_statuses', {}))
             is_task_running = True
             if task.get('is_bus_task'):
@@ -2646,450 +2551,42 @@ async def discover_devices() -> Dict[str, List[Dict[str, Any]]]:
 @app.post('/flash')
 async def flash_device(req: FlashRequest) -> StreamingResponse:
     """Flashes the specified profile to a device."""
-    # Safety: refuse to flash while a print is in progress
-    print_status = await flash_mgr.check_printer_printing()
-    if print_status['printing']:
-        raise HTTPException(
-            status_code=409,
-            detail=f'Cannot flash while printing is in progress (state: {print_status["state"]}, file: {print_status["filename"]}). '
-            'Wait for the print to finish or cancel it first.',
-        )
+    fleet = await fleet_mgr.get_fleet()
+    dev: Dict[str, Any] = next(
+        (dict(d) for d in fleet if d['id'] == req.device_id),
+        {'id': req.device_id, 'name': req.device_id},
+    )
+    dev['method'] = req.method
+    dev['profile'] = req.profile
+    dev['dfu_id'] = req.dfu_id or dev.get('dfu_id')
+    dev['baudrate'] = dev.get('baudrate') or req.baudrate
+    dev['use_magic_baud'] = req.use_magic_baud or dev.get('use_magic_baud')
+    if req.use_dfu_exit is not None:
+        dev['use_dfu_exit'] = req.use_dfu_exit
+        dev['dfu_exit_tested'] = True
 
-    _claim_hardware(f'flash {req.device_id}')
-    task_id: str = f'task_{uuid.uuid4().hex[:12]}'
-    task_store.create_task(task_id)
-    task_store.tasks[task_id]['is_bus_task'] = True
-
-    # Beacon devices skip firmware resolution — update_firmware.py handles everything
-    if req.method == 'beacon':
-
-        async def generate_beacon() -> AsyncGenerator[str, None]:
-            services_stopped = False
-            try:
-                beacon_path = await flash_mgr.get_beacon_klipper_path()
-                if not beacon_path:
-                    yield '!!! Error: beacon_klipper not found in Moonraker update_manager. '
-                    yield 'Ensure beacon_klipper is configured in moonraker.conf [update_manager].\n'
-                    return
-
-                yield await manage_klipper_services('stop', req.keep_moonraker)
-                services_stopped = True
-
-                task_store.update_device_status(
-                    task_id, req.device_id, 'flashing'
-                )
-                async for log in flash_mgr.flash_beacon(
-                    req.device_id, beacon_path
-                ):
-                    if task_store.is_cancelled(task_id):
-                        return
-                    yield log
-
-                task_store.update_device_status(
-                    task_id, req.device_id, 'service'
-                )
-            except Exception as e:
-                yield f'!!! Error during beacon flash: {str(e)}\n'
-                yield '>>> Flashing Beacon failed!\n'
-                task_store.update_device_status(
-                    task_id, req.device_id, 'failed'
-                )
-            finally:
-                if services_stopped:
-                    yield await manage_klipper_services('start', req.keep_moonraker)
-                task_store.complete_task(task_id)
-                _release_hardware()
-
-        return StreamingResponse(
-            generate_beacon(),
-            media_type='text/plain',
-            headers={'X-Task-Id': task_id},
-        )
-
-    try:
-        firmware_path: Optional[str] = resolve_firmware_path(
-            req.profile, req.method
-        )
-        if firmware_path is None:
+    if req.method != 'beacon':
+        if not req.profile:
+            raise HTTPException(status_code=400, detail='No profile given.')
+        problem = _preflight(dev)
+        if problem:
             raise HTTPException(
                 status_code=400,
-                detail=f"Firmware for profile '{req.profile}' not found. Please build first.",
+                detail=f"Cannot flash profile '{req.profile}': {problem}.",
             )
-    except Exception:
-        # The claim is only released by the streaming generator, which never
-        # starts if we bail out here.
-        _release_hardware()
-        raise
+    await _require_idle('flash')
 
-    async def generate() -> AsyncGenerator[str, None]:
-        services_stopped = False
-        try:
-            if task_store.is_cancelled(task_id):
-                return
+    async def work(task_id: str) -> None:
+        task_store.tasks[task_id]['is_bus_task'] = True
+        results, _ = await _flash_devices(
+            task_id, [dev], 'flash-all', req.keep_moonraker, explicit=True
+        )
+        result = results.get(dev['name'], 'NOT FLASHED (cancelled)')
+        if result != 'SUCCESS':
+            task_store.fail_task(task_id)
+            task_store.add_log(task_id, f'!!! {dev["name"]}: {result}\n')
 
-            # Stop services early to clear the bus
-            yield await manage_klipper_services('stop', req.keep_moonraker)
-            services_stopped = True
-
-            # Query the fleet to determine the interface, baudrate, bridge and katapult settings for this device
-            interface = 'can0'
-            baudrate = req.baudrate if req.baudrate else 250000
-            is_katapult = True  # Default to True for backward compatibility
-            is_bridge = False
-            fleet_serial_id: Optional[str] = None
-            try:
-                fleet = await fleet_mgr.get_fleet()
-                for d in fleet:
-                    if d.get('id') == req.device_id:
-                        interface = d.get('interface', interface)
-                        baudrate = d.get('baudrate', baudrate)
-                        is_katapult = d.get('is_katapult', True)
-                        is_bridge = d.get('is_bridge', False)
-                        fleet_serial_id = d.get('serial_id')
-                        break
-            except Exception:
-                logger.warning(
-                    'Failed to read fleet for device %s, using defaults (interface=%s, baudrate=%s)',
-                    req.device_id,
-                    interface,
-                    baudrate,
-                    exc_info=True,
-                )
-
-            # Resolve how this device flashes (static protocol) once, from the
-            # same logic the batch path uses. 'direct' devices (AVR/SAM) flash in
-            # place with `make flash` and never reboot into a bootloader.
-            flash_protocol = resolve_flash_protocol(
-                {
-                    'method': req.method,
-                    'profile': req.profile,
-                    'is_katapult': is_katapult,
-                    'is_bridge': is_bridge,
-                }
-            )
-            flashes_direct = flash_protocol == 'direct'
-            if flashes_direct:
-                is_katapult = False
-
-            # Snapshot current serial devices BEFORE reboot (for diff-based detection)
-            initial_serials: List[str] = [
-                d['id']
-                for d in await flash_mgr.discover_serial_devices(
-                    skip_moonraker=True
-                )
-            ]
-            new_serial_device: Optional[str] = None
-
-            # 1. Check current status
-            status: str = await flash_mgr.check_device_status(
-                req.device_id,
-                req.method,
-                dfu_id=req.dfu_id,
-                interface=interface,
-                is_bridge=is_bridge,
-                serial_id=fleet_serial_id,
-            )
-            task_store.update_device_status(task_id, req.device_id, status)
-
-            # 2. Reboot if in service
-            if status == 'service':
-                if req.method == 'linux':
-                    # Linux MCU doesn't need a reboot - services are already stopped
-                    # and the binary will be installed directly.
-                    yield '>>> Linux MCU: No reboot needed (binary install).\n'
-                elif req.method == 'dfu' or (
-                    req.method == 'serial' and req.dfu_id
-                ):
-                    if req.use_magic_baud:
-                        yield f'>>> Rebooting {req.device_id} to DFU mode (Magic Baud)...\n'
-                        async for log in flash_mgr.reboot_to_dfu(req.device_id):
-                            if task_store.is_cancelled(task_id):
-                                return
-                            yield log
-                    else:
-                        yield f'!!! MANUAL ACTION REQUIRED: Please put {req.device_id} into DFU mode now (BOOT0 + RESET).\n'
-                        yield '>>> Waiting for DFU device to appear...\n'
-                        # Wait up to 60 seconds for manual entry
-                        found = False
-                        for _ in range(30):
-                            if task_store.is_cancelled(task_id):
-                                return
-                            await asyncio.sleep(2)
-                            resolved_dfu_id: str = (
-                                await flash_mgr.resolve_dfu_id(
-                                    req.device_id, known_dfu_id=req.dfu_id
-                                )
-                            )
-                            dfu_devs: List[
-                                Dict[str, str]
-                            ] = await flash_mgr.discover_dfu_devices()
-                            if any(
-                                d['id'] == resolved_dfu_id for d in dfu_devs
-                            ):
-                                yield '>>> DFU device detected!\n'
-                                found = True
-                                break
-                        if not found:
-                            yield '!!! TIMEOUT: DFU device not found. Aborting flash.\n'
-                            return
-                elif flashes_direct:
-                    # Direct-flash device (e.g. AVR/SAM) — no reboot needed.
-                    # Services are already stopped; it will flash in place.
-                    yield f'>>> Direct-flash device: Skipping bootloader reboot for {req.device_id}.\n'
-                else:
-                    yield f'>>> Rebooting {req.device_id} to Katapult mode...\n'
-                    async for log in flash_mgr.reboot_to_katapult(
-                        req.device_id, method=req.method, baudrate=baudrate
-                    ):
-                        if task_store.is_cancelled(task_id):
-                            return
-                        yield log
-
-                if req.method != 'linux' and not flashes_direct:
-                    yield '>>> Waiting for device to enter bootloader mode...\n'
-                    await asyncio.sleep(2)  # Initial wait for USB bus to settle
-
-                # Active wait for bootloader (up to 30s) - check both DFU and new serial devices
-                # (Skip entirely for Linux MCU and direct-flash devices - no bootloader transition needed)
-                skip_bootloader_wait = req.method == 'linux' or flashes_direct
-                for _ in range(30) if not skip_bootloader_wait else []:
-                    if task_store.is_cancelled(task_id):
-                        return
-                    await asyncio.sleep(1)
-
-                    # Check if DFU device appeared
-                    dfu_devs = await flash_mgr.discover_dfu_devices()
-                    resolved = await flash_mgr.resolve_dfu_id(
-                        req.device_id, known_dfu_id=req.dfu_id
-                    )
-                    if any(d['id'] == resolved for d in dfu_devs):
-                        await asyncio.sleep(1)
-                        break
-
-                    # Check for NEW serial device (Katapult mode) using snapshot diff.
-                    # Issue #16: CAN bridges drop the can0 interface when rebooted to
-                    # Katapult and reappear as USB serial devices.  Detect them here.
-                    if req.method == 'serial' or (
-                        req.method == 'can' and is_bridge
-                    ):
-                        current_serials: List[
-                            Dict[str, str]
-                        ] = await flash_mgr.discover_serial_devices(
-                            skip_moonraker=True
-                        )
-                        current_ids: List[str] = [
-                            d['id'] for d in current_serials
-                        ]
-
-                        # Look for a NEW serial device that wasn't there before
-                        for cid in current_ids:
-                            if cid not in initial_serials:
-                                new_serial_device = cid
-                                yield f'>>> New serial device detected: {cid}\n'
-                                break
-                        if new_serial_device:
-                            break
-
-                        # Fallback: look for ANY Katapult/CanBoot device
-                        for d in current_serials:
-                            if (
-                                'katapult' in d['id'].lower()
-                                or 'canboot' in d['id'].lower()
-                            ):
-                                new_serial_device = d['id']
-                                yield f'>>> Katapult device detected: {d["id"]}\n'
-                                break
-                        if new_serial_device:
-                            break
-
-            if task_store.is_cancelled(task_id):
-                return
-
-            # 3. Resolve ID and Method (in case it changed during reboot or is in a different mode)
-            target_id: str = req.device_id
-            actual_method: str = req.method
-
-            # Issue #16: USB-to-CAN bridges drop the CAN bus when rebooted to
-            # Katapult and reappear as USB serial devices.  If we detected a new
-            # serial device during the wait loop, switch to serial flash.
-            if actual_method == 'can' and is_bridge and new_serial_device:
-                target_id = new_serial_device
-                actual_method = 'serial'
-                yield f'>>> Bridge is now in Katapult mode (serial): {target_id}\n'
-
-            # CAN bridge already in Katapult serial mode (no reboot was needed)
-            if (
-                actual_method == 'can'
-                and is_bridge
-                and status == 'ready'
-                and fleet_serial_id
-            ):
-                if os.path.exists(fleet_serial_id):
-                    target_id = fleet_serial_id
-                    actual_method = 'serial'
-                    yield f'>>> Bridge already in Katapult mode (serial): {target_id}\n'
-
-            # Fallback: if device_id is a /dev/ path but method is still CAN, auto-correct.
-            if actual_method == 'can' and target_id.startswith('/dev/'):
-                yield f'>>> Auto-correcting: {target_id} is a serial path, switching from CAN to serial flash.\n'
-                actual_method = 'serial'
-
-            # If the initial check already found it in DFU mode, lock to DFU immediately.
-            # strict: the resolved ID selects what gets overwritten.
-            if status == 'dfu':
-                resolved_dfu_id: str = await flash_mgr.resolve_dfu_id(
-                    req.device_id, known_dfu_id=req.dfu_id, strict=True
-                )
-                target_id = resolved_dfu_id
-                actual_method = 'dfu'
-                yield f'>>> Device detected in DFU mode. Switching to DFU flash method.\n'
-            elif req.method in ['serial', 'dfu']:
-                # Check DFU status first (strict: picks the flash target)
-                resolved_dfu_id: str = await flash_mgr.resolve_dfu_id(
-                    req.device_id, known_dfu_id=req.dfu_id, strict=True
-                )
-                dfu_devs: List[
-                    Dict[str, str]
-                ] = await flash_mgr.discover_dfu_devices()
-                is_in_dfu: bool = any(
-                    d['id'] == resolved_dfu_id for d in dfu_devs
-                )
-
-                if is_in_dfu:
-                    target_id: str = resolved_dfu_id
-                    actual_method = 'dfu'
-                    if actual_method != req.method:
-                        yield f'>>> Device detected in DFU mode. Switching to DFU flash method.\n'
-                elif new_serial_device:
-                    # Use the new device we found via snapshot diff
-                    target_id = new_serial_device
-                    actual_method = 'serial'
-                    yield f'>>> Using detected Katapult device: {target_id}\n'
-                else:
-                    # Fallback to resolve_serial_id for cases where device ID didn't change
-                    resolved_serial_id: str = await flash_mgr.resolve_serial_id(
-                        req.device_id
-                    )
-                    if os.path.exists(resolved_serial_id):
-                        target_id: str = resolved_serial_id
-                        actual_method = 'serial'
-                        if target_id != req.device_id:
-                            yield f'>>> Resolved serial ID: {req.device_id} -> {target_id}\n'
-
-            if task_store.is_cancelled(task_id):
-                return
-
-            # 4. Flash
-            task_store.update_device_status(task_id, req.device_id, 'flashing')
-            flash_succeeded = False
-            try:
-                if actual_method == 'serial' and flashes_direct:
-                    # Direct-flash device — flash via make flash (handles AVR, SAM, etc.)
-                    config_path: str = profile_config_path(req.profile)
-                    async for log in flash_mgr.flash_make(
-                        target_id, firmware_path, config_path
-                    ):
-                        if task_store.is_cancelled(task_id):
-                            return
-                        if (
-                            '>>> Flashing successful!' in log
-                            or '>>> Flash operation complete.' in log
-                        ):
-                            flash_succeeded = True
-                        yield log
-                elif actual_method == 'serial':
-                    async for log in flash_mgr.flash_serial(
-                        target_id, firmware_path, baudrate=baudrate
-                    ):
-                        if task_store.is_cancelled(task_id):
-                            return
-                        if '>>> Flashing successful!' in log:
-                            flash_succeeded = True
-                        yield log
-                elif actual_method == 'can':
-                    async for log in flash_mgr.flash_can(
-                        target_id, firmware_path, interface=interface
-                    ):
-                        if task_store.is_cancelled(task_id):
-                            return
-                        if '>>> Flashing successful!' in log:
-                            flash_succeeded = True
-                        yield log
-                elif actual_method == 'dfu':
-                    offset: Optional[str] = get_flash_offset(req.profile)
-                    if offset is None:
-                        yield _NO_OFFSET_MSG.format(profile=req.profile)
-                        return
-                    async for log in flash_mgr.flash_dfu(
-                        target_id,
-                        firmware_path,
-                        address=offset,
-                        leave=req.use_dfu_exit
-                        if req.use_dfu_exit is not None
-                        else True,
-                    ):
-                        if task_store.is_cancelled(task_id):
-                            return
-                        if (
-                            '>>> Flashing successful!' in log
-                            or '>>> Flash operation complete.' in log
-                        ):
-                            flash_succeeded = True
-                        yield log
-                elif actual_method == 'linux':
-                    async for log in flash_mgr.flash_linux(firmware_path):
-                        if task_store.is_cancelled(task_id):
-                            return
-                        if (
-                            '>>> Linux MCU binary installed successfully.'
-                            in log
-                        ):
-                            flash_succeeded = True
-                        yield log
-
-                if flash_succeeded:
-                    task_store.update_device_status(
-                        task_id, req.device_id, 'ready'
-                    )
-
-                    # Update version info in fleet after successful flash
-                    build_info = build_mgr.get_last_build_info(req.profile)
-                    if build_info:
-                        await fleet_mgr.update_device_version(
-                            req.device_id, build_info
-                        )
-                        yield f'>>> Version recorded: {build_info.get("version", "unknown")} ({build_info.get("commit", "unknown")})\n'
-
-                    # Issue #17: Post-flash serial rescan — if the USB descriptor changed,
-                    # the /dev/serial/by-id/ path may be different. Detect and update fleet.json.
-                    if req.device_id.startswith('/dev/serial/by-id/'):
-                        yield '>>> Rescanning serial devices after flash...\n'
-                        await asyncio.sleep(3)  # Wait for USB re-enumeration
-                        async for log in flash_mgr.post_flash_rescan(
-                            req.device_id, initial_serials, fleet_mgr
-                        ):
-                            yield log
-                else:
-                    task_store.update_device_status(
-                        task_id, req.device_id, 'failed'
-                    )
-                    yield '!!! Flash failed. Device status set to failed. Check the log above for details.\n'
-            except Exception as e:
-                yield f'!!! Error during flash: {str(e)}\n'
-                task_store.update_device_status(
-                    task_id, req.device_id, 'failed'
-                )
-        except Exception as e:
-            yield f'!!! Error during flash: {str(e)}\n'
-        finally:
-            if services_stopped:
-                yield await manage_klipper_services('start', req.keep_moonraker)
-            task_store.complete_task(task_id)
-            _release_hardware()
-
-    return StreamingResponse(
-        generate(), media_type='text/plain', headers={'X-Task-Id': task_id}
-    )
+    return _stream_task(_launch(f'flash {dev["name"]}', work))
 
 
 @app.post('/flash/reboot')
@@ -3097,51 +2594,28 @@ async def reboot_device(
     device_id: str, mode: str = 'katapult', method: Optional[str] = None
 ) -> StreamingResponse:
     """Reboots a device."""
-    # Safety: refuse to reboot while a print is in progress
-    print_status = await flash_mgr.check_printer_printing()
-    if print_status['printing']:
-        raise HTTPException(
-            status_code=409,
-            detail=f'Cannot reboot devices while printing is in progress (state: {print_status["state"]}, file: {print_status["filename"]}). '
-            'Wait for the print to finish or cancel it first.',
-        )
-
-    _claim_hardware(f'reboot {device_id}')
-    task_id: str = f'task_{uuid.uuid4().hex[:12]}'
-    task_store.create_task(task_id)
-    task_store.tasks[task_id]['is_bus_task'] = True
-
-    # Find device in fleet to check if it's a bridge
+    if mode not in ('katapult', 'dfu', 'regular', 'service'):
+        raise HTTPException(status_code=400, detail=f"Unknown mode '{mode}'")
+    await _require_idle('reboot devices')
     fleet: List[Dict[str, Any]] = await fleet_mgr.get_fleet()
     dev: Dict[str, Any] = next((d for d in fleet if d['id'] == device_id), {})
-    is_bridge = dev.get('is_bridge', False)
 
-    # Use provided method or fall back to fleet entry or default to 'can'
-    actual_method: str = method if method else dev.get('method', 'can')
-    interface = dev.get('interface', 'can0')
-
-    serial_id: Optional[str] = dev.get('serial_id')
-
-    async def generate() -> AsyncGenerator[str, None]:
-        try:
-            async for log in flash_mgr.reboot_device(
+    async def work(task_id: str) -> None:
+        task_store.tasks[task_id]['is_bus_task'] = True
+        await _log_stream(
+            task_id,
+            flash_mgr.reboot_device(
                 device_id,
                 mode,
-                method=actual_method,
-                interface=interface,
-                is_bridge=is_bridge,
-                serial_id=serial_id,
-            ):
-                if task_store.is_cancelled(task_id):
-                    break
-                yield log
-        finally:
-            task_store.complete_task(task_id)
-            _release_hardware()
+                method=method or dev.get('method', 'can'),
+                interface=dev.get('interface') or 'can0',
+                is_bridge=dev.get('is_bridge', False),
+                serial_id=dev.get('serial_id'),
+                dfu_id=dev.get('dfu_id'),
+            ),
+        )
 
-    return StreamingResponse(
-        generate(), media_type='text/plain', headers={'X-Task-Id': task_id}
-    )
+    return _stream_task(_launch(f'reboot {dev.get("name", device_id)}', work))
 
 
 @app.post('/debug/test_magic_baud')
@@ -3149,93 +2623,61 @@ async def test_magic_baud(
     device_id: str, full_cycle: bool = False
 ) -> StreamingResponse:
     """Tests the 1200bps magic baud trick on a device, optionally testing the full cycle."""
-    _claim_hardware(f'DFU cycle test {device_id}')
-    task_id: str = f'task_{uuid.uuid4().hex[:12]}'
-    task_store.create_task(task_id)
-
-    async def generate() -> AsyncGenerator[str, None]:
-        try:
-            yield f'>>> Testing DFU Cycle on {device_id} (Full Cycle: {full_cycle})...\n'
-
-            # 0. Check if already in DFU mode
-            dfu_devs: List[
-                Dict[str, str]
-            ] = await flash_mgr.discover_dfu_devices()
-            found_dfu_id = None
-
-            if dfu_devs and not os.path.exists(device_id):
-                yield '>>> Device is already in DFU mode (or serial port is missing).\n'
-                yield '>>> SUCCESS: DFU device detected.\n'
-                yield '>>> PHASE1_SUCCESS\n'
-                found_dfu_id = dfu_devs[0]['id']
-                if not full_cycle:
-                    return
-            else:
-                # 1. Try the trick
-                try:
-                    import serial
-
-                    ser = serial.Serial(device_id, 1200)
-                    ser.close()
-                    yield '>>> 1200bps signal sent. Waiting 10s for device to reappear in DFU mode...\n'
-                except Exception as e:
-                    yield f'!!! Error sending signal: {str(e)}\n'
-                    return
-
-                # 2. Wait and check for DFU
-                for i in range(10):
-                    if task_store.is_cancelled(task_id):
-                        return
-                    await asyncio.sleep(1)
-                    dfu_devs: List[
-                        Dict[str, str]
-                    ] = await flash_mgr.discover_dfu_devices()
-                    if dfu_devs:
-                        found_dfu_id = dfu_devs[0]['id']
-                        yield f'>>> SUCCESS: DFU device detected ({found_dfu_id}).\n'
-                        yield '>>> PHASE1_SUCCESS\n'
-                        break
-
-                    if not os.path.exists(device_id):
-                        yield f'>>> Device {device_id} disconnected. Waiting for DFU...\n'
-
-                if not found_dfu_id:
-                    yield '!!! TIMEOUT: No DFU device detected after 10s. Magic baud might not be supported.\n'
-                    return
-
-            if full_cycle:
-                yield ">>> Phase 2: Testing 'Restart to Firmware' (DFU Exit)...\n"
-                async for log in flash_mgr.reboot_device(
-                    found_dfu_id, mode='service', method='dfu'
-                ):
-                    if task_store.is_cancelled(task_id):
-                        return
-                    yield log
-
-                yield f'>>> Waiting 10s for serial device {device_id} to return...\n'
-                for i in range(10):
-                    if task_store.is_cancelled(task_id):
-                        return
-                    await asyncio.sleep(1)
-                    if os.path.exists(device_id):
-                        yield f'>>> SUCCESS: Device {device_id} is back online!\n'
-                        yield '>>> PHASE2_SUCCESS\n'
-                        yield '>>> FULL CYCLE SUCCESSFUL.\n'
-                        return
-
-                yield '!!! TIMEOUT: Device did not return to serial mode. You may need to manually reset it.\n'
-        finally:
-            task_store.complete_task(task_id)
-            _release_hardware()
-
-    return StreamingResponse(
-        generate(), media_type='text/plain', headers={'X-Task-Id': task_id}
+    await _require_idle('test DFU')
+    fleet = await fleet_mgr.get_fleet()
+    dev: Dict[str, Any] = next(
+        (dict(d) for d in fleet if d['id'] == device_id),
+        {'id': device_id, 'method': 'serial'},
     )
+
+    async def work(task_id: str) -> None:
+        log = lambda line: task_store.add_log(task_id, line)  # noqa: E731
+        log(f'>>> Testing DFU cycle on {device_id} (full cycle: {full_cycle})...\n')
+        port = await flash_mgr.device_usb_port(dev)
+        found = await flash_mgr.find_bootloader(dev, port=port)
+        if not found:
+            await _log_stream(task_id, flash_mgr.reboot_to_dfu(device_id))
+            for _ in range(10):
+                if task_store.is_cancelled(task_id):
+                    return
+                found = await flash_mgr.find_bootloader(dev, port=port)
+                if found:
+                    break
+                await asyncio.sleep(1)
+        if not found or found[0] != 'dfu':
+            log(
+                f'!!! It entered Katapult ({found[1]}), not DFU.\n'
+                if found
+                else '!!! TIMEOUT: this board did not appear in DFU mode. '
+                'Magic baud might not be supported.\n'
+            )
+            task_store.fail_task(task_id)
+            return
+        log(f'>>> SUCCESS: DFU device detected ({found[1]}).\n>>> PHASE1_SUCCESS\n')
+        if not full_cycle:
+            return
+
+        log(">>> Phase 2: Testing 'Restart to Firmware' (DFU Exit)...\n")
+        await _log_stream(
+            task_id,
+            flash_mgr.reboot_device(found[1], mode='service', method='dfu'),
+        )
+        for _ in range(10):
+            await asyncio.sleep(1)
+            path = await flash_mgr.resolve_serial_id(device_id)
+            if path.startswith('/dev/') and os.path.exists(path):
+                log('>>> PHASE2_SUCCESS\n>>> FULL CYCLE SUCCESSFUL.\n')
+                return
+        log('!!! TIMEOUT: Device did not return to serial mode. You may need to manually reset it.\n')
+        task_store.fail_task(task_id)
+
+    return _stream_task(_launch(f'DFU cycle test {device_id}', work))
 
 
 @app.post('/api/self-update')
 async def self_update(background_tasks: BackgroundTasks) -> Dict[str, str]:
     """Runs the update.sh script in the background."""
+    _require_not_busy()  # The update restarts this service
     update_script: str = os.path.join(
         os.path.dirname(os.path.dirname(__file__)), 'update.sh'
     )

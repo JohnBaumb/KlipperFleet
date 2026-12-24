@@ -254,8 +254,8 @@ class TestDfuTargeting:
         run.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_allows_a_single_device(self):
-        """One board in DFU is unambiguous even if the stored ID is stale."""
+    async def test_refuses_a_single_device_it_cannot_match(self):
+        """The only board in DFU may still be somebody else."""
         fm = FlashManager('/tmp/klipper', '/tmp/katapult')
         devs = [{'id': 'AAA111', 'serial': 'AAA111'}]
 
@@ -273,8 +273,8 @@ class TestDfuTargeting:
                     )
                 ]
             )
-        assert 'Refusing to flash' not in out
-        assert 'Flash operation complete' in out
+        assert 'Refusing to flash' in out
+        assert 'Flash operation complete' not in out
 
     @pytest.mark.asyncio
     async def test_allows_several_devices_when_one_matches(self):
@@ -299,27 +299,6 @@ class TestDfuTargeting:
                 ]
             )
         assert 'Refusing to flash' not in out
-
-    @pytest.mark.asyncio
-    async def test_strict_resolve_does_not_rename_the_target(self):
-        """The single-device fallback must not fire when we had an expectation."""
-        fm = FlashManager('/tmp/klipper', '/tmp/katapult')
-        devs = [{'id': 'OTHER_BOARD', 'serial': 'OTHER_BOARD'}]
-        with patch.object(
-            fm, 'discover_dfu_devices', AsyncMock(return_value=devs)
-        ):
-            strict = await fm.resolve_dfu_id(
-                '/dev/serial/by-id/usb-Klipper_stm32-if00',
-                known_dfu_id='EXPECTED',
-                strict=True,
-            )
-            loose = await fm.resolve_dfu_id(
-                '/dev/serial/by-id/usb-Klipper_stm32-if00',
-                known_dfu_id='EXPECTED',
-                strict=False,
-            )
-        assert strict == '/dev/serial/by-id/usb-Klipper_stm32-if00'
-        assert loose == 'OTHER_BOARD'
 
 
 class TestDfuLockReentrancy:
