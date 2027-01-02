@@ -124,7 +124,7 @@
                     </span>
                 </div>
                 <div v-if="view === 'dashboard'" class="flex items-center mt-1.5 md:mt-0" style="flex-wrap: wrap; gap: 6px;">
-                    <button @click="runBatch('build')" :disabled="busy" title="Compile firmware for every fleet device. Does not flash anything." class="bg-gray-700 hover:bg-gray-600 text-white px-2 md:px-3 py-1 rounded text-[9px] md:text-[10px] font-bold disabled:opacity-50 uppercase whitespace-nowrap flex-none">
+                    <button @click="runBatch('build-all')" :disabled="busy" title="Compile firmware for every fleet device. Does not flash anything." class="bg-gray-700 hover:bg-gray-600 text-white px-2 md:px-3 py-1 rounded text-[9px] md:text-[10px] font-bold disabled:opacity-50 uppercase whitespace-nowrap flex-none">
                         Build All
                     </button>
                     <button @click="runBatch('flash-all')" :disabled="busy || printing" title="Reboot every reachable device into its bootloader and flash it (uses existing firmware; does not build first)." class="bg-gray-700 hover:bg-gray-600 text-white px-2 md:px-3 py-1 rounded text-[9px] md:text-[10px] font-bold disabled:opacity-50 uppercase whitespace-nowrap flex-none">
@@ -1652,7 +1652,7 @@
                         if (!await showConfirm(`Flash ${devs.length} device(s)?`, `${intro}\n\n${lines || '(no devices)'}`)) return;
                     }
                     buildLogs.value += `>>> Starting batch operation: ${action}...\n`;
-                    await runTask(action === 'build' ? building : flashing, `batch/${action}?keep_moonraker=${keepMoonraker.value}`);
+                    await runTask(action === 'build-all' ? building : flashing, `batch/${action}?keep_moonraker=${keepMoonraker.value}`);
                 };
 
                 const cancelTask = async () => {
