@@ -76,7 +76,7 @@
                 <button @click="view = 'backup'; sidebarOpen = false" :class="view === 'backup' ? 'bg-blue-600 text-white' : 'text-gray-300 hover:bg-gray-800 hover:text-white'" class="w-full text-left p-2 rounded flex items-center text-xs transition-colors">
                     <i class="fas fa-archive mr-2"></i> Backup & Restore
                 </button>
-                <button @click="selfUpdate" :disabled="updating" class="w-full text-left p-2 rounded flex items-center text-xs text-gray-300 hover:bg-gray-800 hover:text-white transition-colors">
+                <button @click="selfUpdate" :disabled="updating || busy" :title="busy ? 'Not while a build or flash is running' : ''" class="w-full text-left p-2 rounded flex items-center text-xs text-gray-300 disabled:opacity-50 hover:bg-gray-800 hover:text-white transition-colors">
                     <i class="fas fa-sync-alt mr-2" :class="updating ? 'fa-spin' : ''"></i> 
                     {{ updating ? 'Updating...' : 'Update KlipperFleet' }}
                     <span v-if="updateAvailable" class="ml-auto mr-1 bg-blue-500 text-white text-[9px] font-bold px-1.5 py-0.5 rounded-full" :title="commitsBehind + ' commit(s) behind remote'">{{ commitsBehind }}</span>
@@ -93,7 +93,7 @@
                 </div>
                 <div class="flex items-center text-[10px] text-gray-500">
                     <a href="https://github.com/JohnBaumb/KlipperFleet" target="_blank" rel="noopener noreferrer" class="hover:text-white transition-colors" title="KlipperFleet on GitHub">
-                        <i class="fa-brands fa-github mr-1"></i>v1.6.2-alpha
+                        <i class="fa-brands fa-github mr-1"></i>v1.6.3-alpha
                     </a>
                     <span v-if="currentBranch && currentBranch !== 'main'" class="ml-1 text-yellow-500">({{ currentBranch }})</span>
                     <span v-if="currentCommit" class="ml-auto text-gray-600">{{ currentCommit }}</span>
@@ -106,7 +106,7 @@
             <!-- Header -->
             <header class="h-auto min-h-[3.5rem] md:h-16 mainsail-card border-b border-gray-800 flex flex-col md:flex-row md:items-center md:justify-between px-3 md:px-8 py-2 md:py-0">
                 <div class="flex items-center space-x-3 md:space-x-4">
-                    <button @click="sidebarOpen = !sidebarOpen" class="md:hidden text-gray-400 hover:text-white p-1">
+                    <button @click="sidebarOpen = !sidebarOpen" class="md:hidden text-gray-400 hover:text-white p-1" aria-label="Toggle menu" title="Toggle menu">
                         <i class="fas fa-bars text-lg"></i>
                     </button>
                     <a v-if="hasReferrer" :href="printerUrl" class="hidden md:flex text-gray-400 hover:text-white items-center text-sm transition-colors mr-4 border-r border-gray-800 pr-4">
@@ -123,20 +123,20 @@
                         <i class="fas fa-search fa-spin mr-1 md:mr-2"></i> <span class="hidden sm:inline">Querying...</span>
                     </span>
                 </div>
-                <div v-if="view === 'dashboard'" class="flex items-center space-x-1.5 md:space-x-2 mt-1.5 md:mt-0 overflow-x-auto pb-1 md:pb-0 -mx-1 px-1">
-                    <button @click="runBatch('build-all')" :disabled="building || flashing" title="Compile firmware for every fleet device. Does not flash anything." class="bg-gray-700 hover:bg-gray-600 text-white px-2 md:px-3 py-1 rounded text-[9px] md:text-[10px] font-bold disabled:opacity-50 uppercase whitespace-nowrap flex-none">
+                <div v-if="view === 'dashboard'" class="flex items-center mt-1.5 md:mt-0" style="flex-wrap: wrap; gap: 6px;">
+                    <button @click="runBatch('build-all')" :disabled="busy" title="Compile firmware for every fleet device. Does not flash anything." class="bg-gray-700 hover:bg-gray-600 text-white px-2 md:px-3 py-1 rounded text-[9px] md:text-[10px] font-bold disabled:opacity-50 uppercase whitespace-nowrap flex-none">
                         Build All
                     </button>
-                    <button @click="runBatch('flash-all')" :disabled="building || flashing || printing" title="Reboot every reachable device into its bootloader and flash it (uses existing firmware; does not build first)." class="bg-gray-700 hover:bg-gray-600 text-white px-2 md:px-3 py-1 rounded text-[9px] md:text-[10px] font-bold disabled:opacity-50 uppercase whitespace-nowrap flex-none">
+                    <button @click="runBatch('flash-all')" :disabled="busy || printing" title="Reboot every reachable device into its bootloader and flash it (uses existing firmware; does not build first)." class="bg-gray-700 hover:bg-gray-600 text-white px-2 md:px-3 py-1 rounded text-[9px] md:text-[10px] font-bold disabled:opacity-50 uppercase whitespace-nowrap flex-none">
                         Flash All
                     </button>
-                    <button @click="runBatch('build-flash-ready')" :disabled="building || flashing || printing" title="Build, then flash only devices that can update without a reboot: boards already in a bootloader (Katapult/DFU), direct-flash USB/serial boards, and the host MCU. Running Katapult/CAN MCUs are left alone (use Build & Flash All for those)." class="bg-orange-600 hover:bg-orange-700 text-white px-2 md:px-3 py-1 rounded text-[9px] md:text-[10px] font-bold disabled:opacity-50 uppercase whitespace-nowrap flex-none">
+                    <button @click="runBatch('build-flash-ready')" :disabled="busy || printing" title="Build, then flash only devices that can update without a reboot: boards already in a bootloader (Katapult/DFU), direct-flash USB/serial boards, and the host MCU. Running Katapult/CAN MCUs are left alone (use Build & Flash All for those)." class="bg-orange-600 hover:bg-orange-700 text-white px-2 md:px-3 py-1 rounded text-[9px] md:text-[10px] font-bold disabled:opacity-50 uppercase whitespace-nowrap flex-none">
                         Build & Flash (No Reboot)
                     </button>
-                    <button @click="runBatch('build-flash-all')" :disabled="building || flashing || printing" title="Build, then reboot every reachable device into its bootloader and flash all of them." class="bg-red-700 hover:bg-red-800 text-white px-2 md:px-3 py-1 rounded text-[9px] md:text-[10px] font-bold disabled:opacity-50 uppercase whitespace-nowrap flex-none">
+                    <button @click="runBatch('build-flash-all')" :disabled="busy || printing" title="Build, then reboot every reachable device into its bootloader and flash all of them." class="bg-red-700 hover:bg-red-800 text-white px-2 md:px-3 py-1 rounded text-[9px] md:text-[10px] font-bold disabled:opacity-50 uppercase whitespace-nowrap flex-none">
                         Build & Flash All
                     </button>
-                    <select v-model="keepMoonraker" :disabled="building || flashing" title="What happens to Moonraker while flashing. Keep it running if Moonraker controls a power device (e.g. a GPIO relay for the MCU PSU) that would switch off on restart. Klipper is always stopped and restarted." class="bg-gray-700 text-white px-1 py-1 rounded text-[9px] md:text-[10px] font-bold uppercase flex-none disabled:opacity-50">
+                    <select v-model="keepMoonraker" :disabled="busy" title="What happens to Moonraker while flashing. Keep it running if Moonraker controls a power device (e.g. a GPIO relay for the MCU PSU) that would switch off on restart. Klipper is always stopped and restarted." class="bg-gray-700 text-white px-1 py-1 rounded text-[9px] md:text-[10px] font-bold uppercase flex-none disabled:opacity-50">
                         <option :value="false">Restart Moonraker</option>
                         <option :value="true">Keep Moonraker</option>
                     </select>
@@ -156,13 +156,13 @@
                     <span v-if="services.length === 0" class="text-gray-600 italic flex-none">No services detected</span>
                 </div>
                 <div class="flex items-center space-x-3 md:space-x-4 flex-none">
-                    <button @click="manageServices('start')" class="text-gray-400 hover:text-green-500 transition-colors flex items-center">
+                    <button @click="manageServices('start')" :disabled="busy" class="disabled:opacity-50 text-gray-400 hover:text-green-500 transition-colors flex items-center">
                         <i class="fas fa-play mr-1"></i> <span class="hidden sm:inline">Start All</span><span class="sm:hidden">Start</span>
                     </button>
-                    <button @click="manageServices('stop')" class="text-gray-400 hover:text-red-500 transition-colors flex items-center">
+                    <button @click="manageServices('stop')" :disabled="busy || printing" class="disabled:opacity-50 text-gray-400 hover:text-red-500 transition-colors flex items-center">
                         <i class="fas fa-stop mr-1"></i> <span class="hidden sm:inline">Stop All</span><span class="sm:hidden">Stop</span>
                     </button>
-                    <button @click="manageServices('restart')" class="text-gray-400 hover:text-blue-500 transition-colors flex items-center">
+                    <button @click="manageServices('restart')" :disabled="busy || printing" class="disabled:opacity-50 text-gray-400 hover:text-blue-500 transition-colors flex items-center">
                         <i class="fas fa-sync-alt mr-1"></i> <span class="hidden sm:inline">Restart All</span><span class="sm:hidden">Restart</span>
                     </button>
                 </div>
@@ -172,13 +172,14 @@
             <div class="flex-1 flex flex-col min-h-0 p-3 md:p-8">
                 
                 <!-- Alpha Warning -->
-                <div class="mb-4 md:mb-6 bg-orange-900/20 border border-orange-500/30 rounded-lg p-3 md:p-4 flex items-start md:items-center space-x-3 md:space-x-4 text-orange-200">
+                <div v-if="showAlphaNotice" class="mb-4 md:mb-6 bg-orange-900/20 border border-orange-500/30 rounded-lg p-3 md:p-4 flex items-start md:items-center space-x-3 md:space-x-4 text-orange-200">
                     <i class="fas fa-vial text-xl"></i>
-                    <div class="text-xs">
+                    <div class="text-xs flex-1">
                         <p class="font-bold uppercase tracking-wider mb-1">Alpha Version</p>
                         <p class="opacity-80">Tested on CAN, Linux, and STM32 DFU devices. Compatible with Klipper and Kalico. Fluidd is currently unsupported.</p>
                         <p class="opacity-80 mt-1">Hey you! <a href="https://github.com/JohnBaumb/KlipperFleet/issues" target="_blank" class="underline hover:text-orange-100 transition-colors">Bug reports</a> and <a href="https://github.com/JohnBaumb/KlipperFleet/discussions/2" target="_blank" class="underline hover:text-orange-100 transition-colors">Hardware Compatibility Issues / Success Stories</a> are welcome!</p>
                     </div>
+                    <button @click="dismissAlphaNotice" aria-label="Dismiss this notice" title="Dismiss" class="ml-auto flex-none p-1 hover:text-white"><i class="fas fa-times"></i></button>
                 </div>
 
                 <!-- Dashboard View -->
@@ -188,17 +189,17 @@
                             <div class="flex justify-between items-start mb-4">
                                 <div class="flex-1 min-w-0 mr-2">
                                     <h3 class="text-lg font-bold text-white truncate" :title="dev.name">{{ dev.name }}</h3>
-                                    <div class="flex items-center space-x-2 h-4">
+                                    <div class="flex items-center space-x-2 mt-1">
                                         <span class="flex items-center text-[10px] uppercase font-bold" :class="statusColor(dev.status)">
                                             <i class="fas fa-circle text-[6px] mr-1"></i> {{ formatStatus(dev.status) }}
                                         </span>
                                         <button v-if="dev.method === 'can' || dev.method === 'serial'" 
-                                                @click="rebootDevice(dev.id, (dev.status === 'ready' || dev.status === 'dfu') ? 'regular' : 'katapult', dev.method)" 
-                                                :disabled="flashing || printing"
-                                                class="transition-colors flex items-center justify-center w-4 h-4"
-                                                :class="(dev.status === 'ready' || dev.status === 'dfu') ? 'text-blue-400 hover:text-blue-300' : 'text-gray-500 hover:text-blue-400'"
-                                                :title="(dev.status === 'ready' || dev.status === 'dfu') ? 'Restart to Firmware' : (dev.method === 'serial' ? ('Reboot to DFU' + (dev.status === 'service' ? ' (stops services, device disconnects briefly)' : '')) : 'Reboot to Katapult')">
-                                            <i class="fas fa-power-off text-[8px]"></i>
+                                                @click="confirmReboot(dev)" 
+                                                :disabled="busy || printing"
+                                                class="transition-colors flex items-center px-2 py-1 rounded border border-gray-700 text-[10px] font-bold uppercase disabled:opacity-50"
+                                                :class="inBootloader(dev) ? 'text-blue-400 hover:text-blue-300' : 'text-gray-400 hover:text-blue-400'"
+                                                :title="rebootTitle(dev)">
+                                            <i class="fas fa-power-off mr-1"></i> {{ inBootloader(dev) ? 'Start firmware' : 'Bootloader' }}
                                         </button>
                                     </div>
                                     <div v-if="deviceVersions[dev.id] && (deviceVersions[dev.id].live_version || deviceVersions[dev.id].flashed_version)" 
@@ -221,24 +222,24 @@
                                 </div>
                                 <div class="space-y-2">
                                     <template v-if="dev.method === 'beacon'">
-                                        <button @click="flashBeacon(dev)" :disabled="building || flashing || printing || beaconUpToDate(dev.id)" class="w-full mainsail-btn text-white py-2 rounded text-sm font-bold disabled:opacity-50">
+                                        <button @click="flashBeacon(dev)" :disabled="busy || printing || beaconUpToDate(dev.id)" class="w-full mainsail-btn text-white py-2 rounded text-sm font-bold disabled:opacity-50">
                                             {{ beaconUpToDate(dev.id) ? 'On Latest Firmware' : 'Flash Beacon' }}
                                         </button>
                                     </template>
                                     <template v-else>
                                         <div class="flex space-x-2">
-                                            <button @click="quickBuild(dev)" :disabled="building || flashing" class="flex-1 bg-gray-700 hover:bg-gray-600 text-white py-1.5 rounded text-[10px] font-bold disabled:opacity-50 uppercase">
+                                            <button @click="quickBuild(dev)" :disabled="busy" class="flex-1 bg-gray-700 hover:bg-gray-600 text-white py-1.5 rounded text-[10px] font-bold disabled:opacity-50 uppercase">
                                                 Build
                                             </button>
-                                            <button @click="quickFlashOnly(dev)" :disabled="building || flashing || printing" class="flex-1 bg-gray-700 hover:bg-gray-600 text-white py-1.5 rounded text-[10px] font-bold disabled:opacity-50 uppercase">
+                                            <button @click="quickFlashOnly(dev)" :disabled="busy || printing" class="flex-1 bg-gray-700 hover:bg-gray-600 text-white py-1.5 rounded text-[10px] font-bold disabled:opacity-50 uppercase">
                                                 Flash
                                             </button>
                                         </div>
                                         <div class="flex space-x-2">
-                                            <button @click="quickFlash(dev)" :disabled="building || flashing || printing" class="flex-1 mainsail-btn text-white py-2 rounded text-sm font-bold disabled:opacity-50">
+                                            <button @click="quickFlash(dev)" :disabled="busy || printing" class="flex-1 mainsail-btn text-white py-2 rounded text-sm font-bold disabled:opacity-50">
                                                 Build & Flash
                                             </button>
-                                            <button v-if="dev.profile" @click="buildAndDownload(dev.profile)" :disabled="building || flashing" class="bg-gray-700 hover:bg-gray-600 text-white p-2 rounded flex items-center justify-center" title="Build & Download Binary">
+                                            <button v-if="dev.profile" @click="buildAndDownload(dev)" :disabled="busy" class="bg-gray-700 hover:bg-gray-600 text-white p-2 rounded flex items-center justify-center" title="Build & Download Binary" aria-label="Build & Download Binary">
                                                 <i class="fas fa-download"></i>
                                             </button>
                                         </div>
@@ -293,18 +294,18 @@
                                     <button @click="saveProfile" class="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded text-sm font-bold flex items-center transition-colors">
                                         <i class="fas fa-save mr-2"></i> Save
                                     </button>
-                                    <button v-if="selectedProfile" @click="saveProfileAs" class="bg-gray-700 hover:bg-gray-600 text-white px-3 py-2 rounded text-sm font-bold transition-colors" title="Duplicate Profile">
+                                    <button v-if="selectedProfile" @click="saveProfileAs" class="bg-gray-700 hover:bg-gray-600 text-white px-3 py-2 rounded text-sm font-bold transition-colors" title="Duplicate Profile" aria-label="Duplicate Profile">
                                         <i class="fas fa-copy"></i>
                                     </button>
-                                    <button v-if="selectedProfile" @click="renameProfile" class="bg-gray-700 hover:bg-gray-600 text-white px-3 py-2 rounded text-sm font-bold transition-colors" title="Rename Profile">
+                                    <button v-if="selectedProfile" @click="renameProfile" class="bg-gray-700 hover:bg-gray-600 text-white px-3 py-2 rounded text-sm font-bold transition-colors" title="Rename Profile" aria-label="Rename Profile">
                                         <i class="fas fa-pen"></i>
                                     </button>
-                                    <button v-if="selectedProfile" @click="deleteProfile" class="bg-red-900/50 hover:bg-red-700 text-red-200 px-3 py-2 rounded text-sm font-bold transition-colors" title="Delete Profile">
+                                    <button v-if="selectedProfile" @click="deleteProfile" class="bg-red-900/50 hover:bg-red-700 text-red-200 px-3 py-2 rounded text-sm font-bold transition-colors" title="Delete Profile" aria-label="Delete Profile">
                                         <i class="fas fa-trash"></i>
                                     </button>
                                 </div>
                             </div>
-                            <button v-if="selectedProfile" @click="startBuild()" :disabled="building" class="mainsail-btn text-white px-4 py-2 rounded text-sm font-bold disabled:opacity-50 w-full sm:w-auto">
+                            <button v-if="selectedProfile" @click="startBuild()" :disabled="busy" class="mainsail-btn text-white px-4 py-2 rounded text-sm font-bold disabled:opacity-50 w-full sm:w-auto">
                                 <i class="fas fa-hammer mr-2"></i> Build
                             </button>
                         </div>
@@ -358,7 +359,7 @@
                     <div class="mainsail-card rounded-lg p-4 md:p-6">
                         <div class="flex justify-between items-center mb-4 md:mb-6">
                             <h3 class="text-lg font-bold text-white">Discovered Hardware</h3>
-                            <button @click="discoverDevices" :disabled="querying" class="text-gray-400 hover:text-white disabled:opacity-50" title="Scan for Hardware">
+                            <button @click="discoverDevices" :disabled="querying" class="text-gray-400 hover:text-white disabled:opacity-50" title="Scan for Hardware" aria-label="Scan for Hardware">
                                 <i class="fas fa-sync-alt" :class="querying ? 'fa-spin' : ''"></i>
                             </button>
                         </div>
@@ -382,16 +383,16 @@
                                     </div>
                                     <div class="flex items-center space-x-2 flex-none ml-2">
                                         <button @click="rebootDevice(dev.id, dev.mode === 'ready' ? 'regular' : 'katapult', 'serial')" 
-                                                :disabled="flashing || printing"
+                                                :disabled="busy || printing"
                                                 class="text-xs transition-colors"
                                                 :class="dev.mode === 'ready' ? 'text-blue-400 hover:text-blue-300' : 'text-gray-500 hover:text-blue-400'"
-                                                :title="dev.mode === 'ready' ? 'Restart to Firmware' : 'Reboot to DFU'">
+                                                :title="dev.mode === 'ready' ? 'Restart to firmware' : 'Reboot to bootloader (Klipper loses this board until it restarts)'" :aria-label="dev.mode === 'ready' ? 'Restart to firmware' : 'Reboot to bootloader (Klipper loses this board until it restarts)'">
                                             <i class="fas fa-power-off"></i>
                                         </button>
-                                        <button @click="attachToFleet(dev, 'serial')" class="text-orange-400 hover:text-orange-300 text-xs" title="Attach to existing fleet device">
+                                        <button @click="attachToFleet(dev, 'serial')" class="text-orange-400 hover:text-orange-300 text-xs" title="Attach to existing fleet device" aria-label="Attach to existing fleet device">
                                             <i class="fas fa-link"></i>
                                         </button>
-                                        <button v-if="!dev.managed" @click="addDeviceToFleet(dev, 'serial')" class="text-blue-400 hover:text-blue-300 text-sm">
+                                        <button v-if="!dev.managed" @click="addDeviceToFleet(dev, 'serial')" class="text-blue-400 hover:text-blue-300 text-sm" aria-label="Add to fleet" title="Add to fleet">
                                             <i class="fas fa-plus-circle"></i>
                                         </button>
                                     </div>
@@ -414,13 +415,13 @@
                                     </div>
                                     <div class="flex items-center space-x-2 flex-none ml-2">
                                         <button @click="rebootDevice(dev.id, dev.mode === 'ready' ? 'regular' : 'katapult', 'can')" 
-                                                :disabled="flashing || printing"
+                                                :disabled="busy || printing"
                                                 class="text-xs transition-colors"
                                                 :class="dev.mode === 'ready' ? 'text-blue-400 hover:text-blue-300' : 'text-gray-500 hover:text-blue-400'"
-                                                :title="dev.mode === 'ready' ? 'Restart to Firmware' : 'Reboot to Katapult'">
+                                                :title="dev.mode === 'ready' ? 'Restart to Firmware' : 'Reboot to Katapult'" :aria-label="dev.mode === 'ready' ? 'Restart to Firmware' : 'Reboot to Katapult'">
                                             <i class="fas fa-power-off"></i>
                                         </button>
-                                        <button v-if="!dev.managed" @click="addDeviceToFleet(dev, 'can')" class="text-blue-400 hover:text-blue-300 text-sm flex-none ml-2">
+                                        <button v-if="!dev.managed" @click="addDeviceToFleet(dev, 'can')" class="text-blue-400 hover:text-blue-300 text-sm flex-none ml-2" aria-label="Add to fleet" title="Add to fleet">
                                             <i class="fas fa-plus-circle"></i>
                                         </button>
                                     </div>
@@ -438,13 +439,13 @@
                                         </div>
                                     </div>
                                     <div class="flex items-center space-x-2">
-                                        <button @click="rebootDevice(dev.id, 'regular', 'dfu')" :disabled="flashing || printing" class="text-green-400 hover:text-green-300 text-xs" title="Attempt Restart to Firmware">
+                                        <button @click="rebootDevice(dev.id, 'regular', 'dfu')" :disabled="busy || printing" class="text-green-400 hover:text-green-300 text-xs" title="Attempt Restart to Firmware" aria-label="Attempt Restart to Firmware">
                                             <i class="fas fa-power-off"></i>
                                         </button>
-                                        <button @click="attachToFleet(dev, 'dfu')" class="text-orange-400 hover:text-orange-300 text-xs" title="Attach to existing fleet device">
+                                        <button @click="attachToFleet(dev, 'dfu')" class="text-orange-400 hover:text-orange-300 text-xs" title="Attach to existing fleet device" aria-label="Attach to existing fleet device">
                                             <i class="fas fa-link"></i>
                                         </button>
-                                        <button v-if="!dev.managed" @click="addDeviceToFleet(dev, 'dfu')" class="text-blue-400 hover:text-blue-300 text-sm">
+                                        <button v-if="!dev.managed" @click="addDeviceToFleet(dev, 'dfu')" class="text-blue-400 hover:text-blue-300 text-sm" aria-label="Add to fleet" title="Add to fleet">
                                             <i class="fas fa-plus-circle"></i>
                                         </button>
                                     </div>
@@ -464,7 +465,7 @@
                                             <p class="text-[10px] text-gray-400 font-mono truncate">{{ dev.id }}</p>
                                         </div>
                                     </div>
-                                    <button v-if="!dev.managed" @click="addDeviceToFleet(dev, 'linux')" class="text-blue-400 hover:text-blue-300 text-sm">
+                                    <button v-if="!dev.managed" @click="addDeviceToFleet(dev, 'linux')" class="text-blue-400 hover:text-blue-300 text-sm" aria-label="Add to fleet" title="Add to fleet">
                                         <i class="fas fa-plus-circle"></i>
                                     </button>
                                 </div>
@@ -486,7 +487,7 @@
                                         </div>
                                     </div>
                                     <div class="flex items-center space-x-2 flex-none ml-2">
-                                        <button v-if="!dev.managed" @click="addDeviceToFleet(dev, 'beacon')" class="text-blue-400 hover:text-blue-300 text-sm">
+                                        <button v-if="!dev.managed" @click="addDeviceToFleet(dev, 'beacon')" class="text-blue-400 hover:text-blue-300 text-sm" aria-label="Add to fleet" title="Add to fleet">
                                             <i class="fas fa-plus-circle"></i>
                                         </button>
                                     </div>
@@ -512,7 +513,7 @@
                                             <!-- ponytail: :value + @change, not v-model. dev.id is the v-for key, so per-keystroke mutation would re-create this input and kill focus before @change fires. -->
                                             <input :value="dev.id" @focus="dev._oldId = dev.id" @change="dev.id = $event.target.value; updateFleetDevice(dev)" class="bg-transparent text-[10px] text-gray-400 font-mono focus:outline-none border-b border-transparent focus:border-gray-600 w-full truncate">
                                         </div>
-                                        <button @click="removeDeviceFromFleet(dev.id)" class="flex-none text-red-500 hover:text-red-400 text-xs">
+                                        <button @click="removeDeviceFromFleet(dev.id)" class="flex-none text-red-500 hover:text-red-400 text-xs" aria-label="Remove from fleet" title="Remove from fleet">
                                             <i class="fas fa-trash"></i>
                                         </button>
                                     </div>
@@ -600,7 +601,7 @@
                                                 <p class="text-sm font-bold text-white opacity-80 truncate">{{ dev.name }} (DFU)</p>
                                                 <p class="text-[10px] text-gray-400 font-mono mt-1 truncate">{{ dev.dfu_id }}</p>
                                             </div>
-                                            <button @click="dev.dfu_id = null; updateFleetDevice(dev)" class="flex-none text-gray-500 hover:text-red-400 text-xs transition-colors" title="Detach DFU device">
+                                            <button @click="dev.dfu_id = null; updateFleetDevice(dev)" class="flex-none text-gray-500 hover:text-red-400 text-xs transition-colors" title="Detach DFU device" aria-label="Detach DFU device">
                                                 <i class="fas fa-unlink"></i>
                                             </button>
                                         </div>
@@ -610,7 +611,7 @@
                                                 <span class="text-[9px] bg-orange-900/30 text-orange-300 px-1.5 py-0.5 rounded border border-orange-500/20 font-bold uppercase tracking-tighter">DFU</span>
                                             </div>
                                             <button @click="testMagicBaud(dev)" 
-                                                    :disabled="flashing || printing"
+                                                    :disabled="busy || printing"
                                                     class="text-[9px] bg-gray-700 hover:bg-gray-600 text-gray-300 px-2 py-0.5 rounded border border-gray-600 font-bold uppercase transition-colors disabled:opacity-50"
                                                     :class="{'border-green-500 text-green-400': dev.magic_baud_tested && dev.dfu_status !== 'ready', 'border-orange-500 text-orange-400': dev.dfu_status === 'ready'}"
                                                     title="Test the full DFU entry/exit cycle">
@@ -620,7 +621,7 @@
 
                                             <button v-if="dev.dfu_status === 'ready'"
                                                     @click="rebootDevice(dev.dfu_id, 'regular', 'dfu')" 
-                                                    :disabled="flashing || printing"
+                                                    :disabled="busy || printing"
                                                     class="text-[9px] bg-gray-700 hover:bg-gray-600 text-gray-300 px-2 py-0.5 rounded border border-gray-600 font-bold uppercase transition-colors disabled:opacity-50"
                                                     title="Attempt restart to firmware">
                                                 <i class="fas fa-redo"></i> 
@@ -642,13 +643,13 @@
                                                        :disabled="!dev.dfu_exit_tested"
                                                        @change="updateFleetDevice(dev)"
                                                        class="h-3 w-3 rounded border-gray-700 bg-gray-900 text-orange-600 focus:ring-orange-500 disabled:cursor-not-allowed">
-                                                <span class="text-[9px] text-gray-400 group-hover:text-gray-200 uppercase font-bold" title="AUTO-EXIT: After flashing, attempt to reboot back to runtime/firmware.">Auto-Exit</span>
+                                                <span class="text-[9px] text-gray-400 group-hover:text-gray-200 uppercase font-bold" title="AUTO-EXIT: Reboot back to firmware after flashing. Always attempted until you have run the DFU cycle test; after that this box decides.">Auto-Exit</span>
                                             </label>
                                         </div>
                                         <div v-if="!dev.use_magic_baud && dev.method === 'serial'" class="mt-2 px-2 py-1 bg-orange-900/20 border border-orange-500/20 rounded">
                                             <p class="text-[8px] text-orange-400 uppercase font-bold leading-tight">
                                                 <i class="fas fa-exclamation-triangle mr-1"></i>
-                                                Manual DFU entry required during flash
+                                                You may need to enter DFU by hand (BOOT0 + RESET) during a flash
                                             </p>
                                         </div>
                                     </div>
@@ -672,7 +673,7 @@
                                                 <p class="text-sm font-bold text-white opacity-80 truncate">{{ dev.name }} (Serial)</p>
                                                 <p class="text-[10px] text-gray-400 font-mono mt-1 truncate">{{ dev.serial_id }}</p>
                                             </div>
-                                            <button @click="dev.serial_id = null; updateFleetDevice(dev)" class="flex-none text-gray-500 hover:text-red-400 text-xs transition-colors" title="Detach serial device">
+                                            <button @click="dev.serial_id = null; updateFleetDevice(dev)" class="flex-none text-gray-500 hover:text-red-400 text-xs transition-colors" title="Detach serial device" aria-label="Detach serial device">
                                                 <i class="fas fa-unlink"></i>
                                             </button>
                                         </div>
@@ -683,7 +684,7 @@
                                             </div>
                                             <button v-if="dev.serial_status === 'ready'"
                                                     @click="rebootDevice(dev.serial_id, 'regular', 'serial')" 
-                                                    :disabled="flashing || printing"
+                                                    :disabled="busy || printing"
                                                     class="text-[9px] bg-gray-700 hover:bg-gray-600 text-gray-300 px-2 py-0.5 rounded border border-gray-600 font-bold uppercase transition-colors disabled:opacity-50"
                                                     title="Restart to firmware">
                                                 <i class="fas fa-redo"></i> 
@@ -752,7 +753,7 @@
                                         <span class="text-sm text-gray-300 truncate">{{ backupSelectedFile.name }}</span>
                                         <span class="text-[10px] text-gray-500 flex-none">{{ formatFileSize(backupSelectedFile.size) }}</span>
                                     </div>
-                                    <button @click="backupSelectedFile = null" class="text-gray-500 hover:text-red-400 transition-colors flex-none ml-2">
+                                    <button @click="backupSelectedFile = null" class="text-gray-500 hover:text-red-400 transition-colors flex-none ml-2" aria-label="Clear selected file" title="Clear selected file">
                                         <i class="fas fa-times"></i>
                                     </button>
                                 </div>
@@ -804,16 +805,15 @@
         </main>
 
         <!-- Custom Modal -->
-        <div v-if="modal.show" class="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
-            <div class="bg-gray-800 border border-gray-700 rounded-lg shadow-2xl w-full max-w-md overflow-hidden">
+        <div v-if="modal.show" class="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm" @keydown.esc="closeModal(modal.type === 'selection' ? null : false)">
+            <div ref="modalBox" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="modal-title" class="bg-gray-800 border border-gray-700 rounded-lg shadow-2xl w-full max-w-md overflow-y-auto focus:outline-none" style="max-height: 90vh;">
                 <div class="p-6">
-                    <h3 class="text-lg font-bold text-white mb-2">{{ modal.title }}</h3>
+                    <h3 id="modal-title" class="text-lg font-bold text-white mb-2">{{ modal.title }}</h3>
                     <p class="text-gray-300 text-sm mb-4 whitespace-pre-wrap">{{ modal.message }}</p>
                     
                     <div v-if="modal.type === 'prompt'" class="mb-4">
                         <input v-model="modal.inputValue" 
                                @keyup.enter="closeModal(true)"
-                               @keyup.esc="closeModal(false)"
                                class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500"
                                ref="modalInput">
                     </div>
@@ -851,7 +851,7 @@
     </div>
 
     <script>
-        const { createApp, ref, computed, onMounted, watch } = Vue;
+        const { createApp, ref, computed, onMounted, watch, nextTick } = Vue;
 
         const KconfigNode = {
             name: 'kconfig-node',
@@ -873,7 +873,7 @@
                             <!-- Section collapse toggle -->
                             <button v-if="hasSection" @click="collapsed = !collapsed"
                                     :title="collapsed ? 'Expand section' : 'Collapse section'"
-                                    class="flex-none w-4 text-gray-500 hover:text-gray-200 transition-colors">
+                                    class="flex-none w-4 text-gray-500 hover:text-gray-200 transition-colors" :aria-label="collapsed ? 'Expand section' : 'Collapse section'">
                                 <i class="fas text-xs" :class="collapsed ? 'fa-chevron-right' : 'fa-chevron-down'"></i>
                             </button>
                             <!-- Boolean -->
@@ -953,7 +953,12 @@
                 const printFilename = ref('');
                 const buildLogs = ref("");
                 const currentTaskId = ref(null);
-                const taskCancelled = ref(false);
+                const busy = computed(() => building.value || flashing.value);
+                const showAlphaNotice = ref(localStorage.getItem('kf_alpha_dismissed') !== 'true');
+                const dismissAlphaNotice = () => {
+                    showAlphaNotice.value = false;
+                    localStorage.setItem('kf_alpha_dismissed', 'true');
+                };
                 let fleetMutationVersion = 0;
                 
                 // Computed property to parse color markers into HTML
@@ -980,13 +985,17 @@
                         if (line.trim().startsWith('!!!')) {
                             return `<span class="text-red-400">${line}</span>`;
                         }
+                        // Tool failures arrive as ">>> ..." or as compiler output
+                        if (/\b(failed with return code|Build failed|Flashing (failed|stalled|timed out)|fatal error|error:)/i.test(line)) {
+                            return `<span class="text-red-400">${line}</span>`;
+                        }
                         // Success messages (bright green)
                         if (line.includes('successful') || line.includes('SUCCESS') || line.includes('Complete') ||
                             line.includes('Successfully') || line.includes('COMPLETED')) {
                             return `<span class="text-green-400">${line}</span>`;
                         }
                         // Warning/skip messages (yellow)
-                        if (line.includes('Skipping') || line.includes('SKIPPED') || line.includes('waiting')) {
+                        if (line.includes('Skipping') || line.includes('SKIPPED') || line.includes('WARNING') || line.includes('waiting')) {
                             return `<span class="text-yellow-400">${line}</span>`;
                         }
                         // Section headers (cyan/blue)
@@ -1057,6 +1066,15 @@
                         modal.value = { show: true, title, message, type: 'selection', inputValue: '', options, resolve };
                     });
                 };
+
+                // Move focus into the dialog, so Esc works and a stray Enter
+                // cannot press the button behind it again.
+                const modalBox = ref(null);
+                watch(() => modal.value.show, async (show) => {
+                    if (!show) return;
+                    await nextTick();
+                    (modalBox.value?.querySelector('input') || modalBox.value)?.focus();
+                });
 
                 const closeModal = (result) => {
                     const resolve = modal.value.resolve;
@@ -1348,10 +1366,15 @@
                 };
 
                 const manageServices = async (action) => {
+                    if (action !== 'start' && !await showConfirm(
+                        `${action === 'stop' ? 'Stop' : 'Restart'} all services`,
+                        `This will ${action} Klipper and Moonraker. Heaters and motors turn off. Continue?`
+                    )) return;
                     buildLogs.value += `>>> Requesting services ${action}...\n`;
                     try {
                         const res = await fetch(`services/manage?action=${action}`, { method: 'POST' });
                         const data = await res.json();
+                        if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
                         buildLogs.value += data.message;
                         await fetchServices();
                     } catch (e) {
@@ -1397,6 +1420,9 @@
                     }, 500);
                 };
 
+                const confirmOverwrite = async (name) => !profiles.value.includes(name)
+                    || showConfirm('Overwrite profile', `A profile named "${name}" already exists. Overwrite it?`);
+
                 const saveProfile = async () => {
                     let name = selectedProfile.value;
                     let base_profile = selectedProfile.value;
@@ -1405,6 +1431,7 @@
                         base_profile = null;
                     }
                     if (!name) return;
+                    if (!selectedProfile.value && !await confirmOverwrite(name)) return;
 
                     const values = Object.entries(modifiedValues.value).map(([name, value]) => ({ name, value }));
                     const saveRes = await fetch('config/save', {
@@ -1415,7 +1442,7 @@
                     if (!saveRes.ok) {
                         const errData = await saveRes.json().catch(() => ({}));
                         await showAlert('Save Failed', errData.detail || 'Failed to save profile.');
-                        return;
+                        return false;
                     }
                     
                     const isNew = !selectedProfile.value;
@@ -1433,10 +1460,10 @@
                 const saveProfileAs = async () => {
                     if (!selectedProfile.value) return;
                     const name = await showPrompt("Save Profile As", "Enter new profile name:", `${selectedProfile.value}_copy`);
-                    if (!name || name === selectedProfile.value) return;
+                    if (!name || name === selectedProfile.value || !await confirmOverwrite(name)) return;
 
                     const values = Object.entries(modifiedValues.value).map(([name, value]) => ({ name, value }));
-                    await fetch('config/save', {
+                    const res = await fetch('config/save', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ 
@@ -1445,6 +1472,11 @@
                             base_profile: selectedProfile.value 
                         })
                     });
+                    if (!res.ok) {
+                        const data = await res.json().catch(() => ({}));
+                        await showAlert('Save Failed', data.detail || 'Failed to save profile. Your changes are still here.');
+                        return;
+                    }
                     
                     modifiedValues.value = {};
                     await fetchProfiles();
@@ -1500,97 +1532,134 @@
                     }
                 };
 
-                const startBuild = async (profileName = null, deviceId = null) => {
-                    const target = profileName || selectedProfile.value;
-                    if (!target) return;
-                    
-                    // If we are building the currently selected profile and have unsaved changes, save them first
-                    if (!profileName && Object.keys(modifiedValues.value).length > 0) {
-                        await saveProfile();
-                    }
-                    
-                    taskCancelled.value = false;
-                    building.value = true;
-                    buildLogs.value += `>>> Starting build for ${target}...\n`;
-                    
-                    try {
-                        // POST + device_id: the custom make command is read from
-                        // fleet.json server-side. Sending it in the URL made any page
-                        // the user visits able to run shell on the printer.
-                        let url = `build/${encodeURIComponent(target)}`;
-                        if (deviceId) url += `?device_id=${encodeURIComponent(deviceId)}`;
-                        const response = await fetch(url, { method: 'POST' });
-                        if (!response.ok) {
-                            const detail = await response.json().catch(() => ({}));
-                            throw new Error(detail.detail || `Build request failed (${response.status})`);
+                const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+                // Follow a server task to its end. The task does not depend on this
+                // page, so a dropped connection only means asking again.
+                const followTask = async (taskId) => {
+                    currentTaskId.value = taskId;
+                    let index = 0, misses = 0, text = '';
+                    while (true) {
+                        let task;
+                        try {
+                            const res = await fetch(`task/status/${taskId}?since=${index}`, { cache: 'no-store' });
+                            if (res.status === 404) {
+                                buildLogs.value += '!!! KlipperFleet restarted and lost track of this task. Check the printer before trying again.\n';
+                                return { status: 'lost', text };
+                            }
+                            if (!res.ok) throw new Error(`status ${res.status}`);
+                            task = await res.json();
+                        } catch (e) {
+                            if (++misses === 3) buildLogs.value += '!!! Connection lost. The task keeps running on the printer; reconnecting...\n';
+                            await sleep(Math.min(1000 * misses, 5000));
+                            continue;
                         }
-                        currentTaskId.value = response.headers.get('X-Task-Id');
-
-                        const reader = response.body.getReader();
-                        const decoder = new TextDecoder();
-
-                        while (true) {
-                            const { value, done } = await reader.read();
-                            if (done) break;
-                            const chunk = decoder.decode(value, { stream: true });
-                            buildLogs.value += chunk;
+                        misses = 0;
+                        if (task.logs.length > 0) {
+                            index += task.logs.length;
+                            const lines = task.logs.join('');
+                            text += lines;
                             scrollToBottom();
+                            buildLogs.value += lines;
+                            fetchFleetThrottled();
                         }
-                    } catch (e) {
-                        buildLogs.value += `!!! Error: ${e.message}\n`;
-                    } finally {
-                        building.value = false;
-                        currentTaskId.value = null;
+                        if (task.completed) return { status: task.status, text };
+                        await sleep(500);
                     }
                 };
 
-                const runBatch = async (action) => {
-                    taskCancelled.value = false;
-                    building.value = true;
-                    buildLogs.value += `>>> Starting batch operation: ${action}...\n`;
-                    
+                // Start a task and follow it. ok is true only if it fully succeeded.
+                const runTask = async (flag, url, body = null) => {
+                    flag.value = true;
                     try {
-                        const res = await fetch(`batch/${action}?keep_moonraker=${keepMoonraker.value}`, { method: 'POST' });
+                        const res = await fetch(url, {
+                            method: 'POST',
+                            ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {})
+                        });
                         if (!res.ok) {
-                            const detail = await res.json().catch(() => ({}));
-                            throw new Error(detail.detail || `Batch request failed (${res.status})`);
+                            const data = await res.json().catch(() => ({}));
+                            throw new Error(data.detail || `Request failed (${res.status})`);
                         }
-                        const { task_id } = await res.json();
-                        currentTaskId.value = task_id;
-                        
-                        let lastLogIndex = 0;
-                        while (true) {
-                            // Ask only for lines we have not shown yet; the whole
-                            // log used to come back on every one-second poll.
-                            const statusRes = await fetch(`task/status/${task_id}?since=${lastLogIndex}`);
-                            const task = await statusRes.json();
-
-                            if (task.logs.length > 0) {
-                                buildLogs.value += task.logs.join('');
-                                lastLogIndex += task.logs.length;
-                                scrollToBottom();
-                                // Refresh fleet status when new logs arrive to show real-time status changes
-                                fetchFleetThrottled();
-                            }
-                            
-                            if (task.completed) break;
-                            await new Promise(r => setTimeout(r, 1000));
-                        }
+                        const headerId = res.headers.get('X-Task-Id');
+                        const taskId = headerId || (await res.json()).task_id;
+                        if (headerId) res.body?.cancel();
+                        const { status, text } = await followTask(taskId);
+                        return { ok: status === 'completed', text };
                     } catch (e) {
                         buildLogs.value += `!!! Error: ${e.message}\n`;
+                        return { ok: false, text: '' };
                     } finally {
-                        building.value = false;
+                        flag.value = false;
                         currentTaskId.value = null;
                         fetchFleet();
                     }
                 };
 
+                // After a reload, pick up whatever is still running.
+                const resumeTask = async () => {
+                    try {
+                        const { task_id, label } = await (await fetch('task/active', { cache: 'no-store' })).json();
+                        if (!task_id || busy.value) return;
+                        const flag = label.startsWith('build') ? building : flashing;
+                        flag.value = true;
+                        buildLogs.value += `>>> Reconnected to running task: ${label}\n`;
+                        try {
+                            await followTask(task_id);
+                        } finally {
+                            flag.value = false;
+                            currentTaskId.value = null;
+                            fetchFleet();
+                        }
+                    } catch (e) {
+                        console.error('Failed to check for a running task', e);
+                    }
+                };
+
+                const startBuild = async (profileName = null, deviceId = null) => {
+                    const target = profileName || selectedProfile.value;
+                    if (!target) return false;
+
+                    // Building the selected profile: save its unsaved changes first
+                    if (!profileName && Object.keys(modifiedValues.value).length > 0) {
+                        if (await saveProfile() === false) return false;
+                    }
+                    buildLogs.value += `>>> Starting build for ${target}...\n`;
+                    // The custom make command is read from fleet.json server-side.
+                    let url = `build/${encodeURIComponent(target)}`;
+                    if (deviceId) url += `?device_id=${encodeURIComponent(deviceId)}`;
+                    return (await runTask(building, url)).ok;
+                };
+
+                // One line per device: what would be written to it.
+                const firmwareLines = async (devs, willBuild) => {
+                    let builds = {};
+                    try { builds = await (await fetch('firmware/builds', { cache: 'no-store' })).json(); } catch (e) { /* shown as unknown */ }
+                    return devs.map(d => {
+                        if (d.method === 'beacon') return `- ${d.name}: Beacon firmware`;
+                        const b = builds[d.profile];
+                        return `- ${d.name}: ${d.profile}, ` + (willBuild ? 'new build' : (b ? `${b.version}, built ${b.built_at}` : 'NOT BUILT YET'));
+                    }).join('\n');
+                };
+
+                const runBatch = async (action) => {
+                    if (action.includes('flash')) {
+                        const all = action.includes('flash-all');
+                        const devs = fleet.value.filter(d => d.profile && !d.exclude_from_batch && !d.exclude_from_build);
+                        const lines = await firmwareLines(devs, action.includes('build'));
+                        const intro = all
+                            ? 'Klipper stops, every reachable device below reboots into its bootloader, and gets this firmware:'
+                            : 'Klipper stops, and devices below that can be flashed without a reboot get this firmware:';
+                        if (!await showConfirm(`Flash ${devs.length} device(s)?`, `${intro}\n\n${lines || '(no devices)'}`)) return;
+                    }
+                    buildLogs.value += `>>> Starting batch operation: ${action}...\n`;
+                    await runTask(action === 'build-all' ? building : flashing, `batch/${action}?keep_moonraker=${keepMoonraker.value}`);
+                };
+
                 const cancelTask = async () => {
                     if (!currentTaskId.value) return;
-                    taskCancelled.value = true;
                     try {
                         await fetch(`task/cancel/${currentTaskId.value}`, { method: 'POST' });
-                        buildLogs.value += `>>> Cancellation requested...\n`;
+                        buildLogs.value += `>>> Cancellation requested. A write in progress finishes first...\n`;
                     } catch (e) {
                         buildLogs.value += `!!! Failed to cancel: ${e.message}\n`;
                     }
@@ -1635,55 +1704,22 @@
                     }
                 };
 
-                const startFlash = async (profile, deviceId, method, dfuId = null) => {
-                    // Find the device in fleet to get use_magic_baud setting
-                    const dev = fleet.value.find(d => d.id === deviceId);
-                    const useMagicBaud = dev ? dev.use_magic_baud : false;
-
-                    taskCancelled.value = false;
-                    flashing.value = true;
-                    buildLogs.value += `>>> Flashing ${profile} to ${deviceId}...\n`;
-                    
-                    try {
-                        const response = await fetch('flash', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ 
-                                profile, 
-                                device_id: deviceId, 
-                                method, 
-                                dfu_id: dfuId,
-                                use_magic_baud: useMagicBaud,
-                                keep_moonraker: keepMoonraker.value
-                            })
-                        });
-                        if (!response.ok) {
-                            const detail = await response.json().catch(() => ({}));
-                            throw new Error(detail.detail || `Flash request failed (${response.status})`);
-                        }
-
-                        currentTaskId.value = response.headers.get('X-Task-Id');
-
-                        const reader = response.body.getReader();
-                        const decoder = new TextDecoder();
-
-                        while (true) {
-                            const { value, done } = await reader.read();
-                            if (done) break;
-                            const chunk = decoder.decode(value, { stream: true });
-                            buildLogs.value += chunk;
-                            scrollToBottom();
-                            // Refresh fleet status to show real-time status changes
-                            fetchFleetThrottled();
-                        }
-                    } catch (e) {
-                        buildLogs.value += `!!! Error: ${e.message}\n`;
-                    } finally {
-                        flashing.value = false;
-                        currentTaskId.value = null;
-                        fetchFleet();
-                    }
+                const startFlash = async (dev) => {
+                    buildLogs.value += `>>> Flashing ${dev.name}...\n`;
+                    return (await runTask(flashing, 'flash', {
+                        profile: dev.method === 'beacon' ? null : dev.profile,
+                        device_id: dev.id,
+                        method: dev.method,
+                        dfu_id: dev.dfu_id || null,
+                        use_magic_baud: !!dev.use_magic_baud,
+                        keep_moonraker: keepMoonraker.value
+                    })).ok;
                 };
+
+                const confirmFlash = async (dev, willBuild) => showConfirm(
+                    `Flash ${dev.name}?`,
+                    `Klipper stops while this is written:\n\n${await firmwareLines([dev], willBuild)}`
+                );
 
                 const testMagicBaud = async (dev) => {
                     if (flashing.value) return;
@@ -1707,137 +1743,84 @@
                         if (!confirmed) return;
                     }
 
-                    taskCancelled.value = false;
-                    flashing.value = true;
                     buildLogs.value += `>>> Starting DFU Cycle Test for ${dev.name}...\n`;
-                    
-                    try {
-                        const response = await fetch(`debug/test_magic_baud?device_id=${encodeURIComponent(dev.id)}&full_cycle=true`, { method: 'POST' });
-                        currentTaskId.value = response.headers.get('X-Task-Id');
-
-                        const reader = response.body.getReader();
-                        const decoder = new TextDecoder();
-
-                        let phase1_success = false;
-                        let phase2_success = false;
-                        while (true) {
-                            const { value, done } = await reader.read();
-                            if (done) break;
-                            const chunk = decoder.decode(value, { stream: true });
-                            buildLogs.value += chunk;
-                            if (chunk.includes("PHASE1_SUCCESS")) phase1_success = true;
-                            if (chunk.includes("PHASE2_SUCCESS")) phase2_success = true;
-                            scrollToBottom();
-                        }
-
-                        if (phase1_success) {
-                            dev.magic_baud_tested = true;
-                            dev.use_magic_baud = true;
-                        }
-                        if (phase2_success) {
-                            dev.dfu_exit_tested = true;
-                            dev.use_dfu_exit = true;
-                        }
-                        
-                        if (phase1_success || phase2_success) {
-                            await updateFleetDevice(dev);
-                            let msg = `DFU Cycle Test Results for "${dev.name}":\n\n`;
-                            msg += `1. DFU Entry: ${phase1_success ? 'SUCCESS' : 'FAILED'}\n`;
-                            msg += `2. DFU Exit: ${phase2_success ? 'SUCCESS' : 'FAILED'}\n\n`;
-                            msg += phase1_success && phase2_success 
-                                ? "Full cycle verified! Auto-DFU and Auto-Exit have been enabled."
-                                : "Partial success. Only verified features have been enabled.";
-                            await showAlert("Test Results", msg);
-                        }
-                    } catch (e) {
-                        buildLogs.value += `!!! Error: ${e.message}\n`;
-                    } finally {
-                        flashing.value = false;
-                        currentTaskId.value = null;
-                        fetchFleet();
+                    const { text } = await runTask(flashing, `debug/test_magic_baud?device_id=${encodeURIComponent(dev.id)}&full_cycle=true`);
+                    const phase1_success = text.includes('PHASE1_SUCCESS');
+                    const phase2_success = text.includes('PHASE2_SUCCESS');
+                    if (!phase1_success) return;
+                    dev.magic_baud_tested = true;
+                    dev.use_magic_baud = true;
+                    if (phase2_success) {
+                        dev.dfu_exit_tested = true;
+                        dev.use_dfu_exit = true;
                     }
+                    await updateFleetDevice(dev);
+                    await showAlert("Test Results", `DFU Cycle Test Results for "${dev.name}":\n\n1. DFU Entry: SUCCESS\n2. DFU Exit: ${phase2_success ? 'SUCCESS' : 'FAILED'}\n\n`
+                        + (phase2_success
+                            ? "Full cycle verified! Auto-DFU and Auto-Exit have been enabled."
+                            : "Partial success. Only verified features have been enabled."));
+                };
+
+                const hasProfile = async (dev) => {
+                    if (dev.profile) return true;
+                    await showAlert("Missing Profile", "Please assign a profile to this device first.");
+                    return false;
                 };
 
                 const quickFlash = async (dev) => {
-                    if (!dev.profile) {
-                        await showAlert("Missing Profile", "Please assign a profile to this device first.");
+                    if (!await hasProfile(dev) || !await confirmFlash(dev, true)) return;
+                    view.value = 'dashboard';
+                    if (!await startBuild(dev.profile, dev.id)) {
+                        buildLogs.value += `!!! ${dev.name} was not flashed: the build did not succeed.\n`;
                         return;
                     }
-                    view.value = 'dashboard';
-                    await startBuild(dev.profile, dev.id);
-                    if (taskCancelled.value) return;
-                    await startFlash(dev.profile, dev.id, dev.method, dev.dfu_id);
+                    await startFlash(dev);
                 };
 
                 const quickBuild = async (dev) => {
-                    if (!dev.profile) {
-                        await showAlert("Missing Profile", "Please assign a profile to this device first.");
-                        return;
-                    }
+                    if (!await hasProfile(dev)) return;
                     view.value = 'dashboard';
                     await startBuild(dev.profile, dev.id);
                 };
 
                 const quickFlashOnly = async (dev) => {
-                    if (!dev.profile) {
-                        await showAlert("Missing Profile", "Please assign a profile to this device first.");
-                        return;
-                    }
+                    if (!await hasProfile(dev) || !await confirmFlash(dev, false)) return;
                     view.value = 'dashboard';
-                    await startFlash(dev.profile, dev.id, dev.method, dev.dfu_id);
+                    await startFlash(dev);
                 };
 
                 const flashBeacon = async (dev) => {
+                    if (!await confirmFlash(dev, false)) return;
                     view.value = 'dashboard';
-                    await startFlash(null, dev.id, 'beacon');
+                    await startFlash(dev);
                 };
 
-                const buildAndDownload = async (profile) => {
+                const buildAndDownload = async (dev) => {
                     view.value = 'dashboard';
-                    await startBuild(profile);
-                    if (taskCancelled.value) return;
-                    window.location.href = 'download/' + profile;
+                    if (!await startBuild(dev.profile, dev.id)) return;
+                    window.location.href = 'download/' + encodeURIComponent(dev.profile);
+                };
+
+                const inBootloader = (dev) => dev.status === 'ready' || dev.status === 'dfu';
+                const rebootTitle = (dev) => inBootloader(dev)
+                    ? 'Leave the bootloader and start the firmware'
+                    : 'Reboot into the bootloader. Klipper loses this board until it is restarted.';
+                const confirmReboot = async (dev) => {
+                    if (inBootloader(dev)) {
+                        // It may be reachable under its bootloader identity only
+                        if (dev.status === 'dfu' && dev.dfu_id) return rebootDevice(dev.dfu_id, 'regular', 'dfu');
+                        return rebootDevice(dev.id, 'regular', dev.method);
+                    }
+                    if (!await showConfirm(`Reboot ${dev.name} into its bootloader?`, 'Klipper loses this board and shuts down until the board runs its firmware again.')) return;
+                    await rebootDevice(dev.id, 'katapult', dev.method);
                 };
 
                 const rebootDevice = async (deviceId, mode = 'katapult', method = null) => {
-                    taskCancelled.value = false;
-                    flashing.value = true;
-                    const modeText = mode === 'katapult' ? 'Katapult' : 'Regular';
-                    buildLogs.value += `>>> Requesting ${modeText} reboot for ${deviceId}...\n`;
-                    
+                    buildLogs.value += `>>> Requesting ${mode === 'katapult' ? 'bootloader' : 'firmware'} reboot for ${deviceId}...\n`;
                     let url = `flash/reboot?device_id=${encodeURIComponent(deviceId)}&mode=${encodeURIComponent(mode)}`;
                     if (method) url += `&method=${encodeURIComponent(method)}`;
-
-                    try {
-                        const response = await fetch(url, {
-                            method: 'POST'
-                        });
-                        if (!response.ok) {
-                            const detail = await response.json().catch(() => ({}));
-                            throw new Error(detail.detail || `Reboot request failed (${response.status})`);
-                        }
-
-                        currentTaskId.value = response.headers.get('X-Task-Id');
-
-                        const reader = response.body.getReader();
-                        const decoder = new TextDecoder();
-
-                        while (true) {
-                            const { value, done } = await reader.read();
-                            if (done) break;
-                            const chunk = decoder.decode(value, { stream: true });
-                            buildLogs.value += chunk;
-                            scrollToBottom();
-                            // Refresh fleet status to show real-time status changes
-                            fetchFleetThrottled();
-                        }
-                    } catch (e) {
-                        buildLogs.value += `!!! Error: ${e.message}\n`;
-                    } finally {
-                        flashing.value = false;
-                        currentTaskId.value = null;
-                        setTimeout(() => { fetchFleet(); discoverDevices(); }, 2000);
-                    }
+                    await runTask(flashing, url);
+                    setTimeout(() => { fetchFleet(); discoverDevices(); }, 2000);
                 };
 
                 const statusColor = (status) => {
@@ -2101,11 +2084,18 @@
                     try {
                         const res = await fetch('api/self-update', { method: 'POST' });
                         const data = await res.json();
-                        await showAlert("Update Started", data.message);
-                        // Wait a bit then reload
-                        setTimeout(() => {
-                            window.location.reload();
-                        }, 5000);
+                        if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
+                        buildLogs.value += `>>> ${data.message}\n`;
+                        // Reload once the service has gone down and come back.
+                        // Installing dependencies first can take minutes.
+                        let wentDown = false;
+                        for (let i = 0; i < 300; i++) {
+                            await sleep(2000);
+                            const up = await fetch('api/status', { cache: 'no-store' }).then(r => r.ok, () => false);
+                            if (!up) wentDown = true;
+                            else if (wentDown) return window.location.reload();
+                        }
+                        throw new Error('the service did not restart within 10 minutes. See /tmp/klipperfleet-install.log on the printer.');
                     } catch (e) {
                         await showAlert("Update Failed", "Update failed: " + e.message);
                         updating.value = false;
@@ -2219,11 +2209,12 @@
                     }
                 };
 
+                // Follow the log only if the reader has not scrolled up.
                 const scrollToBottom = () => {
-                    setTimeout(() => {
-                        const container = document.getElementById('log-container');
-                        if (container) container.scrollTop = container.scrollHeight;
-                    }, 10);
+                    const container = document.getElementById('log-container');
+                    if (!container) return;
+                    const atEnd = container.scrollHeight - container.scrollTop - container.clientHeight < 60;
+                    if (atEnd) setTimeout(() => { container.scrollTop = container.scrollHeight; }, 10);
                 };
 
                 onMounted(() => {
@@ -2264,6 +2255,7 @@
                         fetchTree(selectedProfile.value);
                         fetchProfileInfo();
                     });
+                    resumeTask();
                     fetchFleet();
                     discoverDevices();
                     fetchSystemStatus();
@@ -2321,7 +2313,7 @@
                     addDeviceToFleet, attachToFleet, updateFleetDevice, onExcludeFromBuildChange, onDeviceProfileChange, removeDeviceFromFleet, error, modifiedValues, formatNotes,
                     printerUrl, printerTitle, hasReferrer, profileInfo, isProfileCanBridge, isProfileLinux,
                     modal, showAlert, showConfirm, showPrompt, closeModal, testMagicBaud,
-                    services, manageServices, cancelTask, currentTaskId,
+                    services, manageServices, cancelTask, currentTaskId, busy, showAlphaNotice, dismissAlphaNotice, modalBox, inBootloader, rebootTitle, confirmReboot,
                     showRawSymbolNames, showOptionalFeatures, isKlipperKconfiglib, firmwareName,
                     deviceVersions, systemKlipperVersion, versionMatch, versionColor, versionTitle,
                     healthIssues, healthChecked,

@@ -189,7 +189,8 @@ class TestPostFlashRescan:
             return_value=[{"id": new_id}]
         )
         # Override serial extraction to return something that won't match
-        flash_mgr._extract_serial_from_id = MagicMock(return_value="NOMATCH")
+        flash_mgr._extract_serial_from_id = MagicMock(
+            side_effect=lambda i: "NOMATCH" if i == old_id else None)
 
         logs = await _collect_logs(
             flash_mgr.post_flash_rescan(old_id, [old_id], fleet_mgr)
@@ -213,7 +214,8 @@ class TestPostFlashRescan:
         ]
 
         flash_mgr.discover_serial_devices = AsyncMock(return_value=new_devices)
-        flash_mgr._extract_serial_from_id = MagicMock(return_value="NOMATCH")
+        flash_mgr._extract_serial_from_id = MagicMock(
+            side_effect=lambda i: "NOMATCH" if i == old_id else None)
 
         logs = await _collect_logs(
             flash_mgr.post_flash_rescan(old_id, [old_id], fleet_mgr)
@@ -232,7 +234,8 @@ class TestPostFlashRescan:
         await fleet_mgr.save_device({"id": old_id, "name": "MCU"})
 
         flash_mgr.discover_serial_devices = AsyncMock(return_value=[])
-        flash_mgr._extract_serial_from_id = MagicMock(return_value="NOMATCH")
+        flash_mgr._extract_serial_from_id = MagicMock(
+            side_effect=lambda i: "NOMATCH" if i == old_id else None)
 
         logs = await _collect_logs(
             flash_mgr.post_flash_rescan(old_id, [old_id], fleet_mgr)
@@ -377,12 +380,12 @@ class TestPostFlashRescan:
     # --- Edge case: _extract_serial_from_id ---
 
     def test_extract_serial_blank_serial_path(self):
-        """A device with no chip serial in the path should still return something."""
+        """A chip name is not a serial: every board with that chip shares it."""
         mgr = FlashManager("/tmp/klipper", "/tmp/katapult")
         result = mgr._extract_serial_from_id(
             "/dev/serial/by-id/usb-Kalico_stm32f103xe-if00"
         )
-        assert result is not None
+        assert result is None
 
     def test_extract_serial_normal_path(self):
         """Normal path with chip serial should extract the serial."""

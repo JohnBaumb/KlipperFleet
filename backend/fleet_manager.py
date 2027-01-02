@@ -4,6 +4,9 @@ import os
 import time
 from typing import List, Dict, Any, Optional
 
+HISTORY_KEYS = ('last_flashed', 'flashed_version', 'flashed_commit', 'live_version')
+
+
 class FleetManager:
     def __init__(self, data_dir: str) -> None:
         self.data_dir: str = data_dir
@@ -43,6 +46,11 @@ class FleetManager:
             save_data.pop('old_id', None)
             for i, d in enumerate(fleet):
                 if d['id'] == target_id:
+                    # Flash history is ours, not the caller's: the UI does not
+                    # send it back, and an edit must not erase it.
+                    for key in HISTORY_KEYS:
+                        if key in d:
+                            save_data.setdefault(key, d[key])
                     fleet[i] = save_data
                     break
             else:

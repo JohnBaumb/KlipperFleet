@@ -16,6 +16,13 @@ sys.path.insert(0, str(project_root))
 _session_loop = asyncio.new_event_loop()
 asyncio.set_event_loop(_session_loop)
 
+import backend.flash_manager  # noqa: E402
+import backend.main  # noqa: E402
+
+# Never wait on hardware that is not there.
+backend.flash_manager.RESCAN_TIMEOUT_S = 0
+backend.main.VERIFY_TIMEOUT_S = 0
+
 
 @pytest.fixture(autouse=True)
 def _keep_event_loop_current():

@@ -192,6 +192,10 @@ User=$USER
 WorkingDirectory=${SRCDIR}
 ExecStart=${KF_VENV}/bin/python3 -m uvicorn backend.main:app --host 0.0.0.0 --port 8321
 Restart=always
+# On stop, signal only the backend, never a running dfu-util or flashtool. The
+# backend finishes the current write, restarts Klipper, then exits.
+KillMode=mixed
+TimeoutStopSec=900
 
 [Install]
 WantedBy=multi-user.target

@@ -5,10 +5,40 @@ import glob
 import time
 import httpx
 import logging
-from typing import List, Dict, AsyncGenerator, Optional, Any, Set
+from typing import List, Dict, AsyncGenerator, Optional, Any, Set, Tuple
 from asyncio.subprocess import Process
 
 logger = logging.getLogger('klipperfleet.flash')
+
+# How long post_flash_rescan waits for a flashed board to come back on USB.
+RESCAN_TIMEOUT_S: float = 15.0
+
+_BOOTLOADER_NAMES = ('katapult', 'canboot')
+_FIRMWARE_NAMES = ('klipper', 'kalico')
+_USB_PORT_RE = re.compile(r'\d+-\d+(\.\d+)*')
+_DFU_UDEV_RULE = '/etc/udev/rules.d/99-stm32-dfu.rules'
+
+
+def is_bootloader_path(path: str) -> bool:
+    return any(n in path.lower() for n in _BOOTLOADER_NAMES)
+
+
+def usb_port_from_sysfs(path: str) -> Optional[str]:
+    """The USB port ('1-1.2') in a resolved sysfs path, or None if not USB."""
+    for part in reversed(path.replace('\\', '/').split('/')):
+        if _USB_PORT_RE.fullmatch(part):
+            return part
+    return None
+
+
+def _dfu_util() -> List[str]:
+    """dfu-util, without sudo when our udev rule grants access.
+
+    We cannot signal a root process, so a hung `sudo dfu-util` cannot be killed.
+    """
+    if os.path.exists(_DFU_UDEV_RULE):
+        return ['dfu-util']
+    return ['sudo', '-n', 'dfu-util']
 
 try:
     from backend.process_utils import terminate
@@ -33,12 +63,104 @@ class FlashManager:
         self._can_lock: asyncio.Lock = asyncio.Lock()
         self._can_cache: Dict[str, List[Dict[str, str]]] = {}
         self._can_cache_time: Dict[str, float] = {}
+        # Last bitrate seen on each interface, so recovery never guesses one.
+        self._can_bitrate: Dict[str, int] = {}
         self._can_cache_ttl_s: float = (
             2.0  # Short TTL to keep status feeling "live"
         )
 
         # Beacon path cache: resolved once at startup, refreshable on demand
         self._beacon_klipper_path: Optional[str] = None
+
+    def usb_port(self, dev_path: str) -> Optional[str]:
+        """The physical USB port behind a serial device.
+
+        A board keeps its port when it re-enumerates as Katapult or DFU, while
+        its name and serial number can both change. Klipper's flash_usb.py
+        identifies boards the same way.
+        """
+        name = os.path.basename(os.path.realpath(dev_path))
+        return usb_port_from_sysfs(
+            os.path.realpath(f'/sys/class/tty/{name}/device')
+        )
+
+    def can_usb_port(self, interface: str) -> Optional[str]:
+        """The USB port of the bridge that provides a CAN interface."""
+        return usb_port_from_sysfs(
+            os.path.realpath(f'/sys/class/net/{interface}/device')
+        )
+
+    async def device_usb_port(self, dev: Dict[str, Any]) -> Optional[str]:
+        """The USB port of a fleet device, read before it is rebooted."""
+        if dev['method'] in ('serial', 'dfu'):
+            path = await self.resolve_serial_id(dev['id'])
+            if path.startswith('/dev/') and os.path.exists(path):
+                return self.usb_port(path)
+        if dev.get('is_bridge'):
+            return self.can_usb_port(dev.get('interface') or 'can0')
+        return None
+
+    async def find_bootloader(
+        self,
+        dev: Dict[str, Any],
+        port: Optional[str] = None,
+        rebooted: bool = False,
+    ) -> Optional[Tuple[str, str]]:
+        """The (method, id) where this exact board can be flashed, or None.
+
+        With a known USB port, only a bootloader on that port counts. Without
+        one, only IDs that name this board count. Being the only bootloader
+        connected is never evidence: it may be a different board.
+        """
+        device_id: str = dev['id']
+        interface: str = dev.get('interface') or 'can0'
+        if dev['method'] == 'can' and not dev.get('is_bridge'):
+            for d in await self.discover_can_devices_with_interface(
+                skip_moonraker=True, force=True, interface=interface
+            ):
+                if d['id'] == device_id and d.get('mode') == 'ready':
+                    return 'can', device_id
+            return None
+
+        serial = self._extract_serial_from_id(device_id)
+        for d in await self.discover_dfu_devices():
+            if port and d.get('path'):
+                match = d['path'] == port
+            else:
+                match = d['id'] in (device_id, dev.get('dfu_id')) or bool(
+                    serial and d.get('serial') == serial
+                )
+            if match:
+                return 'dfu', d['id']
+
+        for d in await self.discover_serial_devices(skip_moonraker=True):
+            sid = d['id']
+            if port:
+                match = self.usb_port(sid) == port
+            else:
+                match = sid in (device_id, dev.get('serial_id')) or bool(
+                    serial and self._extract_serial_from_id(sid) == serial
+                )
+            if not match:
+                continue
+            if is_bootloader_path(sid):
+                return 'serial', sid
+            if rebooted and not any(n in sid.lower() for n in _FIRMWARE_NAMES):
+                # A name that says nothing. Behind a USB-UART chip the path
+                # never changes; a native USB board must have changed its name.
+                native = os.path.realpath(sid).startswith('/dev/ttyACM')
+                if sid != device_id or not native:
+                    return 'serial', sid
+
+        # Plain UART (/dev/ttyAMA0, /dev/serial0): same path in every mode.
+        if (
+            rebooted
+            and port is None
+            and re.match(r'/dev/(ttyAMA|ttyS|serial)\d', device_id)
+            and os.path.exists(device_id)
+        ):
+            return 'serial', device_id
+        return None
 
     async def discover_serial_devices(
         self, skip_moonraker: bool = False
@@ -230,13 +352,17 @@ class FlashManager:
         devices: List[Dict[str, str]] = []
         try:
             process: Process = await asyncio.create_subprocess_exec(
-                'sudo',
-                'dfu-util',
+                *_dfu_util(),
                 '-l',
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            stdout, _ = await process.communicate()
+            try:
+                stdout, _ = await asyncio.wait_for(
+                    process.communicate(), timeout=15.0
+                )
+            finally:
+                await terminate(process)
             lines: List[str] = stdout.decode().splitlines()
 
             # Example line: Found DFU: [0483:df11] ver=0200, devnum=12, cfg=1, intf=0, path="1-1.2", alt=0, name="@Internal Flash  /0x08000000/064*0002Kg", serial="357236543131"
@@ -264,8 +390,12 @@ class FlashManager:
                         serial if (serial and serial != 'UNKNOWN') else path
                     )
 
-                    # Deduplicate (dfu-util lists multiple alt settings per device)
-                    if any(d['id'] == dev_id for d in devices):
+                    # Deduplicate (dfu-util lists multiple alt settings per
+                    # device). By path: clones can share a serial number.
+                    if any(
+                        d['path'] == path if path else d['id'] == dev_id
+                        for d in devices
+                    ):
                         continue
 
                     devices.append(
@@ -279,6 +409,11 @@ class FlashManager:
                             'mode': 'ready',
                         }
                     )
+            # A shared serial number names no board; fall back to the USB path.
+            ids = [d['id'] for d in devices]
+            for d in devices:
+                if ids.count(d['id']) > 1 and d['path']:
+                    d['id'] = d['path']
         except Exception as e:
             logger.error('Error discovering DFU devices: %s', e)
 
@@ -501,9 +636,17 @@ class FlashManager:
                         'state': state,
                         'filename': filename,
                     }
+                # Moonraker answered, but Klipper is not ready: nothing prints.
+                if response.status_code < 500 or response.status_code == 503:
+                    return {
+                        'printing': False,
+                        'state': 'not_ready',
+                        'filename': '',
+                    }
         except Exception:
             pass
-        return {'printing': False, 'state': 'unknown', 'filename': ''}
+        # No answer is not the same as "not printing". Callers decide.
+        return {'printing': False, 'state': 'unreachable', 'filename': ''}
 
     async def trigger_firmware_restart(self) -> None:
         """Sends a FIRMWARE_RESTART command to Klipper via Moonraker."""
@@ -516,14 +659,12 @@ class FlashManager:
         except Exception as e:
             logger.error('Error sending FIRMWARE_RESTART: %s', e)
 
-    async def ensure_canbus_up(
-        self, interface: str = 'can0', bitrate: int = 1000000
-    ) -> None:
-        """Ensures the CAN interface is up."""
+    async def ensure_canbus_up(self, interface: str = 'can0') -> None:
+        """Brings the CAN interface up, only ever at a bitrate it already had."""
         try:
-            # Check if up
             process: Process = await asyncio.create_subprocess_exec(
                 'ip',
+                '-details',
                 'link',
                 'show',
                 interface,
@@ -531,22 +672,32 @@ class FlashManager:
                 stderr=asyncio.subprocess.PIPE,
             )
             stdout, _ = await process.communicate()
-            if b'state UP' not in stdout:
-                logger.info('Bringing up %s...', interface)
-                process = await asyncio.create_subprocess_exec(
-                    'sudo',
-                    'ip',
-                    'link',
-                    'set',
-                    interface,
-                    'up',
+            if process.returncode != 0:
+                return  # Interface does not exist (bridge unplugged/rebooting)
+            rate = re.search(rb'\bbitrate (\d+)', stdout)
+            if rate:
+                self._can_bitrate[interface] = int(rate.group(1))
+            if b'state UP' in stdout:
+                return
+            cmd = ['sudo', '-n', 'ip', 'link', 'set', interface, 'up']
+            if not rate:
+                if interface not in self._can_bitrate:
+                    logger.warning(
+                        '%s is down and has no bitrate configured; leaving it '
+                        'alone rather than guessing one.',
+                        interface,
+                    )
+                    return
+                cmd += [
                     'type',
                     'can',
                     'bitrate',
-                    str(bitrate),
-                )
-                await process.wait()
-                await asyncio.sleep(1)
+                    str(self._can_bitrate[interface]),
+                ]
+            logger.info('Bringing up %s...', interface)
+            process = await asyncio.create_subprocess_exec(*cmd)
+            await process.wait()
+            await asyncio.sleep(1)
         except Exception as e:
             logger.error('Error ensuring CAN up: %s', e)
 
@@ -808,29 +959,33 @@ class FlashManager:
             return False
 
     def _extract_serial_from_id(self, device_id: str) -> Optional[str]:
-        """Helper to extract a potential serial number from a device ID or path."""
+        """The hardware serial number in a device ID, or None if it has none.
+
+        Must not return a vendor or chip name: every CH340 board shares
+        "usb-1a86", so matching on it selects somebody else's board.
+        """
         if not device_id:
             return None
-
-        # 1. If it's a path, extract from filename
         if device_id.startswith('/dev/serial/by-id/'):
-            filename = os.path.basename(device_id)
-            # Heuristic: the serial is usually the longest part between underscores or before -if
-            parts = filename.replace('-if', '_').split('_')
-            # Filter out common prefixes/suffixes
-            candidates = [
-                p
-                for p in parts
-                if p not in ['usb', 'Klipper', 'katapult', 'CanBoot', '00']
-            ]
-            if candidates:
-                # Sort by length, longest is likely the serial
-                return sorted(candidates, key=len, reverse=True)[0]
-
-        # 2. If it's not a path and looks like a serial number (long enough, no slashes)
-        if not '/' in device_id and len(device_id) > 5:
+            name = re.sub(
+                r'-if\d+(-port\d+)?$', '', os.path.basename(device_id)
+            )
+            parts = name.split('_')
+            serial = parts[-1]
+            # Klipper/Katapult names are always <brand>_<chip>_<serial>.
+            branded = len(parts) >= 3 and any(
+                n in parts[0].lower()
+                for n in _FIRMWARE_NAMES + _BOOTLOADER_NAMES
+            )
+            if branded and serial != '12345':  # Klipper's fixed default serial
+                return serial
+            if re.fullmatch(r'[0-9A-Za-z]{8,}', serial) and re.search(
+                r'\d', serial
+            ) and not re.match(r'(stm32|rp2|atmega|sam|lpc)', serial.lower()):
+                return serial
+            return None
+        if '/' not in device_id and len(device_id) > 5:
             return device_id
-
         return None
 
     async def post_flash_rescan(
@@ -838,103 +993,82 @@ class FlashManager:
         old_device_id: str,
         initial_serials: List[str],
         fleet_mgr: Any,
+        port: Optional[str] = None,
+        dev: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
-        """Issue #17: After a successful flash, rescan serial devices and update
-        fleet.json if the USB descriptor (and thus /dev/serial/by-id/ path) changed.
+        """Issue #17: After a successful flash, wait for the board to come back
+        and update fleet.json if its /dev/serial/by-id/ path changed.
 
-        Strategy:
-        1. Match by chip serial suffix (e.g. rp2040_E66160F42367B137) — unique and reliable.
-        2. Fallback: diff-based detection (one device disappeared, one new appeared).
-        3. If ambiguous, log a warning and let the user resolve manually.
+        Matches by USB port, then by chip serial, then (only once the wait is
+        over) by "one path disappeared, one appeared". A bootloader path never
+        counts: saving it would leave the fleet pointing at a name that vanishes.
+        `dev['fleet_id']`, when given, follows the change.
         """
-        current_serials_raw: List[
-            Dict[str, str]
-        ] = await self.discover_serial_devices(skip_moonraker=True)
-        current_ids: List[str] = [d['id'] for d in current_serials_raw]
-
-        # If the old path still exists, nothing changed
-        if old_device_id in current_ids:
-            return
-
-        # Strategy 1: Match by chip serial suffix
         old_serial = self._extract_serial_from_id(old_device_id)
-        if old_serial:
-            for cid in current_ids:
-                if old_serial in cid:
-                    updated = await fleet_mgr.update_device_id(
-                        old_device_id, cid
-                    )
-                    if updated:
-                        yield f'>>> Device path changed: {old_device_id} -> {cid}\n'
-                        yield f'>>> Fleet updated automatically (matched by serial: {old_serial}).\n'
-                    else:
-                        yield f'>>> WARNING: Device re-enumerated as {cid} but fleet entry not found for update.\n'
-                    return
+        deadline = time.monotonic() + RESCAN_TIMEOUT_S
+        new_id: Optional[str] = None
+        reason = ''
+        while True:
+            current_ids: List[str] = [
+                d['id']
+                for d in await self.discover_serial_devices(skip_moonraker=True)
+            ]
+            if old_device_id in current_ids:
+                return
+            running = [c for c in current_ids if not is_bootloader_path(c)]
+            by_port = [c for c in running if port and self.usb_port(c) == port]
+            by_serial = [
+                c
+                for c in running
+                if old_serial and self._extract_serial_from_id(c) == old_serial
+            ]
+            if by_port:
+                new_id, reason = by_port[0], f'USB port: {port}'
+            elif len(by_serial) == 1:
+                new_id, reason = by_serial[0], f'serial: {old_serial}'
+            if new_id or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(1)
 
-        # Strategy 2: Diff-based — find which device disappeared and which appeared
-        disappeared = [s for s in initial_serials if s not in current_ids]
-        appeared = [s for s in current_ids if s not in initial_serials]
+        appeared = [c for c in running if c not in initial_serials]
+        if (
+            new_id is None
+            and old_device_id in initial_serials
+            and len(appeared) == 1
+        ):
+            new_id, reason = appeared[0], 'diff: 1 disappeared, 1 appeared'
 
-        if old_device_id in disappeared and len(appeared) == 1:
-            new_id = appeared[0]
-            updated = await fleet_mgr.update_device_id(old_device_id, new_id)
-            if updated:
-                yield f'>>> Device path changed: {old_device_id} -> {new_id}\n'
-                yield f'>>> Fleet updated automatically (matched by diff: 1 disappeared, 1 appeared).\n'
-            else:
-                yield f'>>> WARNING: Device re-enumerated as {new_id} but fleet entry not found for update.\n'
+        if new_id is None:
+            yield f'>>> WARNING: Device {old_device_id} did not re-appear after flash.\n'
+            if appeared:
+                yield f'>>> New devices detected: {", ".join(appeared)}\n'
+            yield '>>> Please verify the board and update the device ID manually if needed.\n'
             return
 
-        # Strategy 3: Ambiguous — warn the user
-        yield f'>>> WARNING: Device {old_device_id} did not re-appear after flash.\n'
-        if appeared:
-            yield f'>>> New devices detected: {", ".join(appeared)}\n'
-        yield '>>> Please verify fleet.json and update the device ID manually if needed.\n'
+        if await fleet_mgr.update_device_id(old_device_id, new_id):
+            if dev is not None:
+                dev['fleet_id'] = new_id
+            yield f'>>> Device path changed: {old_device_id} -> {new_id}\n'
+            yield f'>>> Fleet updated automatically (matched by {reason}).\n'
+            yield '>>> If printer.cfg uses the old path, update its serial: line too.\n'
+        else:
+            yield f'>>> WARNING: Device re-enumerated as {new_id} but fleet entry not found for update.\n'
 
     async def resolve_dfu_id(
-        self,
-        device_id: str,
-        known_dfu_id: Optional[str] = None,
-        strict: bool = False,
+        self, device_id: str, known_dfu_id: Optional[str] = None
     ) -> str:
-        """Attempts to find a DFU device ID that matches a Serial ID (via serial number).
-        If strict=True, does not fall back to single-device assumption."""
+        """The ID of the DFU device that is this board, or device_id unchanged.
+
+        Matches the attached DFU ID or the serial number. It never assumes a
+        lone DFU device is the target: that wrote firmware to the wrong board.
+        """
         devs: List[Dict[str, str]] = await self.discover_dfu_devices()
-
-        if not devs:
-            return device_id
-
-        # 1. If we have a known DFU ID, try to find it exactly
-        if known_dfu_id:
-            for d in devs:
-                if d['id'] == known_dfu_id:
-                    return d['id']
-
-            # 2. If known_dfu_id is a generic name (like STM32FxSTM32),
-            # and there's only one DFU device, assume it's the one.
-            if not strict and len(devs) == 1:
-                return devs[0]['id']
-
-        # 3. Try to match by serial number
-        target_serial = self._extract_serial_from_id(device_id)
+        serial = self._extract_serial_from_id(device_id)
         for d in devs:
-            if d['id'] == device_id:
-                return d['id']
-            # Check if the DFU serial matches
-            if (
-                d.get('serial')
-                and target_serial
-                and d['serial'] == target_serial
+            if d['id'] in (device_id, known_dfu_id) or (
+                serial and d.get('serial') == serial
             ):
                 return d['id']
-
-        # 4. Fallback: If there is only ONE DFU device connected, assume it is the target.
-        # This handles cases where the DFU serial is generic (e.g. "STM32FxSTM32") or
-        # does not match the Klipper serial number.
-        # Skipped in strict mode to avoid flashing the wrong device.
-        if not strict and len(devs) == 1:
-            return devs[0]['id']
-
         return device_id
 
     async def resolve_serial_id(
@@ -964,10 +1098,13 @@ class FlashManager:
                     break
 
         if target_serial:
-            for s in serials:
-                # Match if the target serial is in the new ID
-                if target_serial in s['id']:
-                    return s['id']
+            matches = [
+                s['id']
+                for s in serials
+                if self._extract_serial_from_id(s['id']) == target_serial
+            ]
+            if len(matches) == 1:
+                return matches[0]
 
         return device_id
 
@@ -1054,7 +1191,6 @@ class FlashManager:
 
         async for line in self._run_flash_command(cmd):
             yield line
-        yield '>>> Flashing Beacon successful!\n'
 
     async def check_device_status(
         self,
@@ -1086,7 +1222,10 @@ class FlashManager:
                 if s['id'] == device_id:
                     return 'ready'
                 # Or match by serial number if we have one
-                if target_serial and target_serial in s['id']:
+                if (
+                    target_serial
+                    and self._extract_serial_from_id(s['id']) == target_serial
+                ):
                     return 'ready'
 
             # 2. Check if it's in DFU mode
@@ -1206,6 +1345,7 @@ class FlashManager:
         interface: str = 'can0',
         is_bridge: bool = False,
         serial_id: Optional[str] = None,
+        dfu_id: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         """Reboots a device, either to Katapult, DFU, or a regular reboot."""
         if mode == 'katapult':
@@ -1225,7 +1365,9 @@ class FlashManager:
             # If it's a serial device, check if it's actually in DFU mode right now
             if method == 'serial':
                 dfus = await self.discover_dfu_devices()
-                resolved_dfu_id = await self.resolve_dfu_id(device_id)
+                resolved_dfu_id = await self.resolve_dfu_id(
+                    device_id, known_dfu_id=dfu_id
+                )
                 if any(d['id'] == resolved_dfu_id for d in dfus):
                     method = 'dfu'
                     device_id = resolved_dfu_id
@@ -1245,7 +1387,9 @@ class FlashManager:
                             restart_firmware_serial,
                         )
 
-                        result = restart_firmware_serial(serial_id)
+                        result = await asyncio.to_thread(
+                            restart_firmware_serial, serial_id
+                        )
                         yield result + '\n'
                         yield '>>> Restart command sent via serial. Device should return to firmware.\n'
                     except Exception as e:
@@ -1257,7 +1401,9 @@ class FlashManager:
                             restart_firmware_can,
                         )
 
-                        result = restart_firmware_can(interface, device_id)
+                        result = await asyncio.to_thread(
+                            restart_firmware_can, interface, device_id
+                        )
                         yield result + '\n'
                         yield '>>> Regular reboot command sent.\n'
                     except Exception as e:
@@ -1268,7 +1414,7 @@ class FlashManager:
                 # is to perform a dummy upload with the ':leave' flag.
                 # We use 0x08000000 as the default start address for STM32.
                 cmd: List[str] = [
-                    'dfu-util',
+                    *_dfu_util(),
                     '-d',
                     '0483:df11',
                     '-a',
@@ -1281,23 +1427,32 @@ class FlashManager:
                     '1',
                 ]
 
-                # Try to disambiguate if possible
-                if ':' not in device_id and '/' in device_id:  # Path
-                    cmd.extend(['-p', device_id])
-                elif ':' not in device_id:  # Serial
-                    cmd.extend(['-S', device_id])
+                target = await self._find_dfu(device_id)
+                if target is None:
+                    yield f'!!! {device_id} is not in DFU mode. Nothing to restart.\n'
+                    return
+                cmd.extend(self._dfu_selector(target))
 
                 # Ensure the dummy file doesn't block the upload
                 if os.path.exists('/tmp/reboot_dummy'):
                     os.remove('/tmp/reboot_dummy')
 
-                process: Process = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                )
-                stdout, _ = await process.communicate()
-                yield stdout.decode()
+                async with self._dfu_lock:
+                    self._dfu_cache_time = 0.0
+                    process: Process = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                    )
+                    try:
+                        stdout, _ = await asyncio.wait_for(
+                            process.communicate(), timeout=30.0
+                        )
+                    except asyncio.TimeoutError:
+                        stdout = b'Timed out.\n'
+                    finally:
+                        await terminate(process)
+                yield stdout.decode(errors='replace')
                 if process.returncode == 0:
                     yield '>>> Leave request sent. Device should reboot into firmware shortly.\n'
                 else:
@@ -1311,7 +1466,9 @@ class FlashManager:
                         restart_firmware_serial,
                     )
 
-                    result = restart_firmware_serial(device_id)
+                    result = await asyncio.to_thread(
+                        restart_firmware_serial, device_id
+                    )
                     yield result + '\n'
                     yield '>>> Restart command sent. Device should return to firmware.\n'
                 except Exception as e:
@@ -1462,34 +1619,21 @@ class FlashManager:
             yield f'!!! Error copying profile config: {e}\n'
             return
 
-        # Ensure the firmware in out/ is up to date for this profile.
-        # 'make flash' will rebuild only if necessary.
+        # Flash the saved artifact, not a rebuild: a plain `make flash` recompiles
+        # from whatever ~/klipper holds now and drops any custom make command.
+        # -o tells make to take a file as is.
+        cmd: List[str] = ['make']
+        out_dir = os.path.join(self.klipper_dir, 'out')
+        base = os.path.splitext(firmware_path)[0]
+        for ext in ('.elf', '.elf.hex', '.bin', '.uf2'):
+            if os.path.exists(base + ext):
+                os.makedirs(out_dir, exist_ok=True)
+                shutil.copy(base + ext, os.path.join(out_dir, f'klipper{ext}'))
+                cmd += ['-o', f'out/klipper{ext}']
+        cmd += ['flash', f'FLASH_DEVICE={device_id}']
         yield f'>>> Running make flash FLASH_DEVICE={device_id}...\n'
-        process: Process = await asyncio.create_subprocess_exec(
-            'make',
-            'flash',
-            f'FLASH_DEVICE={device_id}',
-            cwd=self.klipper_dir,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-
-        try:
-            while True:
-                if process.stdout is None:
-                    break
-                chunk: bytes = await process.stdout.read(128)
-                if not chunk:
-                    break
-                yield chunk.decode(errors='replace')
-
-            await process.wait()
-            if process.returncode == 0:
-                yield '>>> Flashing successful!\n'
-            else:
-                yield f'>>> Flashing failed with return code {process.returncode}\n'
-        finally:
-            await terminate(process)
+        async for line in self._run_flash_command(cmd, cwd=self.klipper_dir):
+            yield line
 
     async def flash_can(
         self, uuid: str, firmware_path: str, interface: str = 'can0'
@@ -1531,178 +1675,97 @@ class FlashManager:
         """Flashes a device in DFU mode using dfu-util."""
         yield f'>>> Flashing {firmware_path} via DFU to {address} (Leave: {leave})...\n'
 
-        # Refuse to write firmware to a board we cannot name. dfu-util selects
-        # by VID:PID (0483:df11), so with several STM32s sitting in DFU it picks
-        # one arbitrarily, and the wrong firmware at the wrong offset bricks the
-        # board. One device on the bus is unambiguous; more than one needs a
-        # selector we can trust.
-        present = await self.discover_dfu_devices()
-        if len(present) > 1 and not any(
-            d['id'] == device_id or d.get('serial') == device_id
-            for d in present
-        ):
+        # Refuse to write to a board we cannot name, even when it is the only one
+        # in DFU: that is exactly what another board waiting in DFU looks like.
+        target = await self._find_dfu(device_id)
+        if target is None:
             yield (
-                f'!!! Refusing to flash: {len(present)} devices are in DFU mode '
-                f"and none matches '{device_id}'. dfu-util would pick one at "
-                'random. Detach the others, or attach the correct DFU ID to '
-                'this device in the fleet, then retry.\n'
+                f"!!! Refusing to flash: no device in DFU mode matches "
+                f"'{device_id}'. If the board is in DFU, attach its DFU ID to "
+                'this device in the Fleet Manager, then retry.\n'
             )
             yield '>>> Flashing failed with return code 1\n'
             return
 
         # Prevent concurrent dfu-util calls (like UI polling dfu-util -l) while flashing.
         async with self._dfu_lock:
-            # Invalidate any cached dfu-util -l results since the device will transition.
-            self._dfu_cache_time = 0.0
-
-            # We try to be specific if we have a serial or path
-            # device_id here could be the serial number or the path from discover_dfu_devices
-
             # STRATEGY: Download WITHOUT :leave first, then issue a separate
             # DFU detach. Some STM32 bootloaders timeout on get_status after
             # long erase/write when :leave is present.
-            cmd: List[str] = [
-                'sudo',
-                'dfu-util',
-                '-a',
-                '0',
-                '-d',
-                '0483:df11',
-                '-s',
-                address,
-                '-D',
-                firmware_path,
-            ]
-
-            # If device_id looks like a serial number (usually alphanumeric, long)
-            # AND it is not a path (does not start with /dev/)
-            if (
-                device_id
-                and len(device_id) > 5
-                and not device_id.startswith('/dev/')
-            ):
-                cmd.extend(['-S', device_id])
-            # If it looks like a path (e.g. 1-1.2)
-            elif (
-                device_id
-                and '-' in device_id
-                and not device_id.startswith('/dev/')
-            ):
-                cmd.extend(['-p', device_id])
-            elif device_id and device_id.startswith('/dev/'):
-                yield f">>> WARNING: Device ID '{device_id}' looks like a serial path, not a DFU ID. Skipping specific device selection.\n"
-
-            # Retry mechanism for the download phase
+            base: List[str] = [*_dfu_util(), '-a', '0', '-d', '0483:df11']
             max_retries = 3
             flash_success = False
             for attempt in range(max_retries):
+                if attempt > 0:
+                    yield f'>>> Retry attempt {attempt + 1}/{max_retries}...\n'
+                    await asyncio.sleep(2)
+                    # The device may have re-enumerated. Retry only the same one.
+                    # _locked: we hold _dfu_lock, and it is not reentrant.
+                    self._dfu_cache_time = 0.0
+                    port = target.get('path')
+                    target = next(
+                        (
+                            d
+                            for d in await self._discover_dfu_devices_locked()
+                            if (port and d.get('path') == port)
+                            or d['id'] == target['id']
+                        ),
+                        target,
+                    )
                 try:
-                    if attempt > 0:
-                        yield f'>>> Retry attempt {attempt + 1}/{max_retries}...\n'
-                        await asyncio.sleep(2)
-                        # Re-resolve DFU device ID in case USB re-enumerated.
-                        # _locked: we are inside `async with self._dfu_lock`
-                        # already, and the lock is not reentrant.
-                        self._dfu_cache_time = 0.0
-                        new_devs = await self._discover_dfu_devices_locked()
-                        if new_devs:
-                            # Rebuild the command with the potentially new device ID
-                            cmd = [
-                                'sudo',
-                                'dfu-util',
-                                '-a',
-                                '0',
-                                '-d',
-                                '0483:df11',
-                                '-s',
-                                address,
-                                '-D',
-                                firmware_path,
-                            ]
-                            # Only re-target a device we can actually match.
-                            # Picking new_devs[0] "best effort" meant a retry
-                            # could silently jump to a different board.
-                            resolved = next(
-                                (
-                                    d
-                                    for d in new_devs
-                                    if d['id'] == device_id
-                                    or d.get('serial') == device_id
-                                ),
-                                new_devs[0] if len(new_devs) == 1 else None,
-                            )
-                            rid = resolved['id'] if resolved else None
-                            if (
-                                rid
-                                and len(rid) > 5
-                                and not rid.startswith('/dev/')
-                            ):
-                                cmd.extend(['-S', rid])
-                            elif (
-                                rid
-                                and '-' in rid
-                                and not rid.startswith('/dev/')
-                            ):
-                                cmd.extend(['-p', rid])
-
-                    current_success = False
-                    async for line in self._run_flash_command(cmd):
+                    async for line in self._run_flash_command(
+                        base
+                        + self._dfu_selector(target)
+                        + ['-s', address, '-D', firmware_path]
+                    ):
                         yield line
                         if '>>> Flashing successful!' in line:
-                            current_success = True
-
-                    if current_success:
-                        flash_success = True
-                        break
+                            flash_success = True
                 except Exception as e:
                     yield f'>>> Error during flash attempt {attempt + 1}: {e}\n'
+                if flash_success:
+                    break
+            self._dfu_cache_time = 0.0
 
             if not flash_success:
                 yield '!!! Flash operation failed after multiple attempts.\n'
                 return
 
-            # If successful and leave is requested, send a separate tiny command to exit DFU
             if leave:
                 yield '>>> Sending DFU leave request to reboot device...\n'
-                # We use a 0-length download to the base address with :leave to trigger a reset
-                # We use -R as well for extra robustness on some bootloaders
-                leave_cmd: List[str] = [
-                    'sudo',
-                    'dfu-util',
-                    '-a',
-                    '0',
-                    '-d',
-                    '0483:df11',
-                    '-R',
-                    '-s',
-                    f'{address}:leave',
-                ]
-                if (
-                    device_id
-                    and len(device_id) > 5
-                    and not device_id.startswith('/dev/')
-                ):
-                    leave_cmd.extend(['-S', device_id])
-                elif (
-                    device_id
-                    and '-' in device_id
-                    and not device_id.startswith('/dev/')
-                ):
-                    leave_cmd.extend(['-p', device_id])
-
-                # Run the leave command
-                # dfu-util can return non-zero here (commonly 251) because the device disconnects
-                # during detach/reset while switching back to runtime. Treat that as success.
+                # dfu-util often returns non-zero here (commonly 251) because
+                # the device disconnects while it switches back to runtime.
                 async for line in self._run_flash_command(
-                    leave_cmd, ok_returncodes={0, 251}
+                    base
+                    + self._dfu_selector(target)
+                    + ['-R', '-s', f'{address}:leave'],
+                    ok_returncodes={0, 251},
                 ):
-                    if 'Flashing successful' in line or 'Done' in line:
+                    if '>>> Flashing successful!' in line:
                         yield '>>> Device rebooted successfully.\n'
+                    elif '>>> Flashing failed' in line:
+                        yield '>>> WARNING: The firmware was written, but the board did not confirm leaving DFU. Press reset if it does not come back.\n'
                     else:
                         yield line
+            else:
+                yield '>>> Auto-Exit is off: the board stays in DFU until you reset it.\n'
 
             yield '>>> Flash operation complete.\n'
             self._dfu_cache_time = 0.0
+
+    async def _find_dfu(self, device_id: str) -> Optional[Dict[str, str]]:
+        """The DFU device with this exact ID, serial number, or USB path."""
+        for d in await self.discover_dfu_devices():
+            if device_id in (d['id'], d.get('serial'), d.get('path')):
+                return d
+        return None
+
+    @staticmethod
+    def _dfu_selector(dev: Dict[str, str]) -> List[str]:
+        """dfu-util arguments that pick exactly this device."""
+        if dev.get('path'):
+            return ['-p', dev['path']]
+        return ['-S', dev['id']]
 
     async def _run_sudo_command(self, cmd: List[str]) -> tuple:
         """Runs a command via sudo -n (non-interactive). Returns (returncode, output)."""
@@ -1793,12 +1856,16 @@ class FlashManager:
             yield f'!!! Error during Linux MCU installation: {str(e)}\n'
 
     async def _run_flash_command(
-        self, cmd: list, ok_returncodes: Optional[Set[int]] = None
+        self,
+        cmd: list,
+        ok_returncodes: Optional[Set[int]] = None,
+        cwd: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         if ok_returncodes is None:
             ok_returncodes = {0}
         process: Process = await asyncio.create_subprocess_exec(
             *cmd,
+            cwd=cwd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
@@ -1827,7 +1894,10 @@ class FlashManager:
                 yield chunk.decode(errors='replace')
 
             if timed_out_msg:
-                await terminate(process)
+                if not await terminate(process):
+                    # Still writing: nothing else may touch the board yet.
+                    yield '!!! Could not stop the flash tool. Waiting for it to exit...\n'
+                    await process.wait()
                 yield f'>>> Flashing {timed_out_msg}. Check that the device is on the bus and the ID is correct.\n'
                 return
 
