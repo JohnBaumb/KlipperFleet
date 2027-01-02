@@ -123,7 +123,7 @@ class TestHardwareClaim:
 class TestBatchActionValidation:
     def test_known_actions_cover_the_ui_buttons(self):
         assert set(main_mod.BATCH_ACTIONS) == {
-            'build',
+            'build-all',
             'flash-ready',
             'flash-all',
             'build-flash-ready',

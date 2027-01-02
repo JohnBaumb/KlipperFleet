@@ -1355,7 +1355,7 @@ async def cancel_task_operation(task_id: str) -> Dict[str, str]:
 # 'flash' in action), so an unrecognised action used to return a task_id and
 # then silently do nothing. Only these combinations exist in the UI.
 BATCH_ACTIONS = (
-    'build',
+    'build-all',
     'flash-ready',
     'flash-all',
     'build-flash-ready',
