@@ -85,7 +85,7 @@ async def lifespan(application: FastAPI):
 
 
 app = FastAPI(
-    title='KlipperFleet API', version='1.6.2-alpha', lifespan=lifespan
+    title='KlipperFleet API', version='1.6.3-alpha', lifespan=lifespan
 )
 
 
